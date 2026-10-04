@@ -40,6 +40,7 @@ public class CloudDataStore {
     private BackendType backendType = BackendType.SQLITE;
     private volatile long lastDbErrorLogAt = 0L;
     private volatile String lastDbErrorSignature = "";
+    private volatile LobbyProfileStore lobbyStore;
 
     public synchronized void initialize(ConfigManager config) {
         String type = config.getDatabaseType();
@@ -59,6 +60,7 @@ public class CloudDataStore {
     }
 
     public synchronized void shutdown() {
+        lobbyStore = null;
         if (dataSource != null) {
             dataSource.close();
             dataSource = null;
@@ -231,6 +233,21 @@ public class CloudDataStore {
         } catch (SQLException e) {
             CentralLogger.error("DataStore", "Failed to create tables", e);
         }
+
+        // Cloudweiter Lobby-Spielerdaten (Coins, XP, Besitz, Statistiken, Dokumente, Idempotenz).
+        // Bewusst eigener Block: ein Fehler in den Altlasten-Tabellen soll die Lobby-Tabellen nicht verhindern.
+        try (Connection c = dataSource.getConnection(); Statement s = c.createStatement()) {
+            boolean mysql = backendType == BackendType.MYSQL;
+            LobbyProfileStore.createTables(s, mysql);
+            lobbyStore = new LobbyProfileStore(dataSource, mysql);
+        } catch (SQLException e) {
+            CentralLogger.error("DataStore", "Failed to create lobby tables", e);
+        }
+    }
+
+    /** Lobby-Spielerdaten-Speicher; {@code null} bei Mongo-Backend oder wenn die Tabellen nicht angelegt werden konnten. */
+    public LobbyProfileStore getLobbyStore() {
+        return lobbyStore;
     }
 
     public void savePlayerData(PlayerData data) {

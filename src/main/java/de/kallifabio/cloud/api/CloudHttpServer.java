@@ -86,8 +86,8 @@ public class CloudHttpServer {
     private volatile Map<String, Object> cachedSystemDoctorPayload;
     private volatile long cachedSystemDoctorAt = 0L;
     private boolean tlsEnabled = false;
-    private int port = DEFAULT_PORT;
-    private int wsPort = DEFAULT_WS_PORT;
+    private int port = Integer.getInteger("kalli.cloud.api.port", DEFAULT_PORT);
+    private int wsPort = Integer.getInteger("kalli.cloud.api.wsPort", DEFAULT_WS_PORT);
 
     public CloudHttpServer() {
         this.gson = new Gson();
@@ -351,6 +351,15 @@ public class CloudHttpServer {
         registerContext("/api/v1/permissions/player", this::handlePermissionPlayerAlias);
         registerContext("/api/v1/permissions/check", this::handlePermissionCheck);
         registerContext("/api/v1/events/lobby", this::handleLobbyEvent);
+
+        // Cloudweiter Lobby-Spielerdaten, Bestenlisten, Netzwerk-Spielerzahl (Logik in LobbyProfileApi)
+        LobbyProfileApi lobbyApi = createLobbyProfileApi();
+        registerContext("/api/v1/lobby/profile", lobbyApi::handleProfile);
+        registerContext("/api/v1/lobby/profile/update", lobbyApi::handleUpdate);
+        registerContext("/api/v1/lobby/profile/spend", lobbyApi::handleSpend);
+        registerContext("/api/v1/lobby/leaderboard", lobbyApi::handleLeaderboard);
+        registerContext("/api/v1/lobby/leaderboard/rank", lobbyApi::handleRank);
+        registerContext("/api/v1/network/players", lobbyApi::handleNetworkPlayers);
         registerContext("/api/v1/signs", this::handleSigns);
         registerContext("/api/v1/signs/render", this::handleSignsRender);
         registerContext("/api/v1/signs/upsert", this::handleSignUpsert);
@@ -411,6 +420,57 @@ public class CloudHttpServer {
         // Dashboard (serve static HTML)
         registerContext("/dashboard", this::handleDashboard);
         registerContext("/", this::handleRoot);
+    }
+
+    /** Nur fuer Tests: ersetzt den Lobby-Store (sonst kommt er aus Master/CloudDataStore). */
+    volatile de.kallifabio.cloud.data.LobbyProfileStore lobbyStoreOverride;
+
+    private LobbyProfileApi createLobbyProfileApi() {
+        LobbyProfileApi.Host host = new LobbyProfileApi.Host() {
+            @Override
+            public boolean authenticate(HttpExchange exchange) {
+                return authenticateRequest(exchange);
+            }
+
+            @Override
+            public void send(HttpExchange exchange, int status, Object body) throws IOException {
+                sendResponse(exchange, status, body);
+            }
+
+            @Override
+            public void sendRaw(HttpExchange exchange, int status, Object body) throws IOException {
+                sendRawJson(exchange, status, body);
+            }
+
+            @Override
+            public String requestId(HttpExchange exchange) {
+                return resolveRequestId(exchange);
+            }
+        };
+        return new LobbyProfileApi(host,
+                () -> {
+                    if (lobbyStoreOverride != null) {
+                        return lobbyStoreOverride;
+                    }
+                    Master m = Master.getInstance();
+                    return m == null || m.getDataStore() == null ? null : m.getDataStore().getLobbyStore();
+                },
+                () -> {
+                    Master m = Master.getInstance();
+                    return m == null ? Map.of() : m.getRunningServers();
+                });
+    }
+
+    /** Wie sendResponse, aber ohne Normalisierung des Fehlerformats (Vertrag: 409 {"error":"insufficient_coins",...}). */
+    private void sendRawJson(HttpExchange exchange, int statusCode, Object data) throws IOException {
+        byte[] payload = gson.toJson(data).getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "application/json");
+        exchange.getResponseHeaders().set("X-Request-Id", resolveRequestId(exchange));
+        applyCorsHeaders(exchange);
+        exchange.sendResponseHeaders(statusCode, payload.length);
+        try (OutputStream os = exchange.getResponseBody()) {
+            os.write(payload);
+        }
     }
 
     private void registerContext(String path, HttpHandler handler) {
@@ -4435,6 +4495,46 @@ public class CloudHttpServer {
                 security:
                   - ApiKeyAuth: []
                 paths:
+                  /lobby/profile:
+                    get:
+                      summary: Lobby player profile (stats, owned, docs); unknown player -> exists=false
+                      parameters:
+                        - { name: playerUuid, in: query, required: true, schema: { type: string } }
+                      responses:
+                        '200': { description: Profile }
+                        '400': { description: Invalid playerUuid }
+                  /lobby/profile/update:
+                    post:
+                      summary: Atomic profile update (add/max/min/set, ownedAdd, docs CAS, requestId idempotency)
+                      responses:
+                        '200': { description: Profile plus conflicts and duplicate }
+                        '400': { description: Validation error }
+                        '403': { description: ADMIN role required }
+                  /lobby/profile/spend:
+                    post:
+                      summary: Atomic coin spend with optional owned items
+                      responses:
+                        '200': { description: Profile }
+                        '409': { description: insufficient_coins or already_owned }
+                  /lobby/leaderboard:
+                    get:
+                      summary: Leaderboard for a metric
+                      parameters:
+                        - { name: metric, in: query, required: true, schema: { type: string } }
+                        - { name: limit, in: query, schema: { type: integer, default: 10, maximum: 100 } }
+                        - { name: order, in: query, schema: { type: string, enum: [desc, asc] } }
+                      responses:
+                        '200': { description: Entries }
+                  /lobby/leaderboard/rank:
+                    get:
+                      summary: Rank and value of a player for a metric
+                      responses:
+                        '200': { description: rank and value (0/0 if the player has no value) }
+                  /network/players:
+                    get:
+                      summary: Network-wide player count per server and group
+                      responses:
+                        '200': { description: online, servers, groups, proxies, timestamp }
                   /health:
                     get:
                       summary: API health

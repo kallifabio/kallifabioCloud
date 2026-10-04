@@ -632,6 +632,31 @@ curl -H "X-API-Key: <KEY>" "http://<host>:8081/api/v1/selectors/preview?id=lobby
 - `405`: Falsche HTTP-Methode
 - `500`: Interner Fehler
 
+## Lobby-Spielerdaten (cloudweit)
+
+Tabellen: `lobby_player`, `lobby_stat`, `lobby_doc`, `lobby_request` (SQLite/MySQL; bei Mongo `503 LOBBY_STORE_UNAVAILABLE`).
+GET = `VIEWER`, POST = `ADMIN`. Statistik-Schlüssel `^[a-z0-9_]{1,32}$` (max. 64 je Spieler), Werte `long`.
+
+### `GET /api/v1/lobby/profile?playerUuid=<uuid>`
+`{"exists","playerUuid","name","stats":{},"owned":[],"docs":{"k":{"version","json"}},"updatedAt"}` (unbekannt: `exists:false`, leere Maps).
+
+### `POST /api/v1/lobby/profile/update`
+Body (nur `playerUuid` Pflicht): `name`, `requestId`, `add`, `max`, `min`, `set`, `ownedAdd`, `docs{key:{baseVersion,json}}`.
+Atomar in einer Transaktion; Reihenfolge `add`, `max`, `min`, `set`; `add` klemmt auf >= 0. Dokumente per Compare-and-Set
+(neu: `baseVersion` 0), Konflikte in `conflicts`. Antwort = Profil + `conflicts` + `duplicate` (gleiche `requestId` ändert nichts, 24h gemerkt).
+
+### `POST /api/v1/lobby/profile/spend`
+Body: `playerUuid`, `amount` (>= 0), `ownedAdd`, `requestId`, `name`. `409 {"error":"insufficient_coins","coins":X}` bzw. `409 {"error":"already_owned"}`.
+
+### `GET /api/v1/lobby/leaderboard?metric=&limit=10&order=desc|asc`
+`{"metric","order","entries":[{"rank","playerUuid","name","value"}],"updatedAt"}`; Gleichstand nach Name (dann UUID).
+
+### `GET /api/v1/lobby/leaderboard/rank?metric=&playerUuid=&order=`
+`{"rank","value"}` (0/0 ohne Wert).
+
+### `GET /api/v1/network/players`
+`{"online","servers":{},"groups":{},"proxies":[],"timestamp"}`. Quelle: gemeldete Spielerzahlen der Nicht-Proxy-Server.
+
 ## cURL Schnellbeispiele
 
 ```bash
