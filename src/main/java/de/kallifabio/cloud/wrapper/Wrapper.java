@@ -186,6 +186,8 @@ public class Wrapper {
         kryo.register(Message.APIResponse.class);
 
         // Arrays fuer byte[]
+        kryo.register(Message.WrapperTask.class);
+        kryo.register(Message.WrapperTaskResult.class);
         kryo.register(byte[].class);
 
         ConsoleScreenManager.printToTerminal(ConsoleColors.PREFIX + ConsoleColors.getCurrentTime() +
@@ -297,6 +299,7 @@ public class Wrapper {
         register.maxMemory = maxMemory;
         register.availableMemory = calculateAvailableMemory();
         register.version = "1.0.2";
+        register.token = new ConfigManager().getWrapperToken();
 
         client.sendTCP(register);
 
@@ -317,6 +320,8 @@ public class Wrapper {
             handlePlayerTransfer((Message.PlayerTransfer) object);
         } else if (object instanceof Message.PermissionSync) {
             handlePermissionSync((Message.PermissionSync) object);
+        } else if (object instanceof Message.WrapperTask) {
+            handleWrapperTask((Message.WrapperTask) object);
         }
     }
 
@@ -334,8 +339,102 @@ public class Wrapper {
                     ConsoleColors.getCurrentTime() + " [OK] Registrierung bestaetigt von Master: " + ack.masterId);
         } else {
             ConsoleScreenManager.printToTerminal(ConsoleColors.RED + ConsoleColors.PREFIX +
-                    ConsoleColors.getCurrentTime() + " Registrierung abgelehnt");
+                    ConsoleColors.getCurrentTime() + " Registrierung abgelehnt - stimmt CloudMaster.Network.WrapperToken "
+                    + "in der Wrapper-Config mit dem Token des Masters ueberein?");
         }
+    }
+
+    /**
+     * Welt-Backup/-Restore im Auftrag des Masters. Laeuft in einem eigenen Thread, weil Welten gross sind und der
+     * Netzwerk-Thread nicht blockieren darf. Das Archiv wandert ueber die Wrapper-API des Masters (Wrapper-Token).
+     */
+    private void handleWrapperTask(Message.WrapperTask task) {
+        Thread worker = new Thread(() -> {
+            try {
+                ConfigManager cfg = new ConfigManager();
+                if ("BACKUP_WORLDS".equals(task.type)) {
+                    runWorldBackup(cfg, task);
+                } else if ("RESTORE_WORLDS".equals(task.type)) {
+                    runWorldRestore(cfg, task);
+                } else {
+                    reportTaskResult(task, false, "Unknown task type " + task.type);
+                }
+            } catch (Exception e) {
+                CentralLogger.warn("Wrapper/" + wrapperId, "Auftrag " + task.taskId + " fehlgeschlagen: " + e.getMessage());
+                reportTaskResult(task, false, String.valueOf(e.getMessage()));
+            }
+        }, "wrapper-task-" + task.taskId);
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private void runWorldBackup(ConfigManager cfg, Message.WrapperTask task) throws Exception {
+        java.nio.file.Path serverDir = java.nio.file.Path.of("servers", safeSegment(task.group), safeSegment(task.server));
+        if (!java.nio.file.Files.isDirectory(serverDir)) {
+            reportTaskResult(task, false, "Server directory not found on wrapper " + wrapperId + ": " + serverDir);
+            return;
+        }
+        java.nio.file.Path zip = java.nio.file.Files.createTempFile("world-backup-" + task.server + "-", ".zip");
+        try {
+            try (java.io.OutputStream out = java.nio.file.Files.newOutputStream(zip)) {
+                de.kallifabio.cloud.master.backup.WorldArchive.writeWorldsBackup(serverDir, task.group, task.server, out);
+            }
+            java.net.http.HttpResponse<String> response = java.net.http.HttpClient.newHttpClient().send(
+                    TemplateSyncClient.request(cfg, TemplateSyncClient.baseUrl(cfg)
+                                    + "/api/v1/wrapper/backups/upload?task=" + java.net.URLEncoder.encode(task.taskId, java.nio.charset.StandardCharsets.UTF_8))
+                            .header("Content-Type", "application/zip")
+                            .POST(java.net.http.HttpRequest.BodyPublishers.ofFile(zip)).build(),
+                    java.net.http.HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() / 100 != 2) {
+                reportTaskResult(task, false, "Upload rejected by master: HTTP " + response.statusCode());
+            }
+            // Bei Erfolg schliesst der Master den Auftrag selbst ab, sobald das Archiv gespeichert ist.
+        } finally {
+            java.nio.file.Files.deleteIfExists(zip);
+        }
+    }
+
+    private void runWorldRestore(ConfigManager cfg, Message.WrapperTask task) throws Exception {
+        java.nio.file.Path zip = java.nio.file.Files.createTempFile("world-restore-" + task.server + "-", ".zip");
+        try {
+            java.net.http.HttpResponse<java.nio.file.Path> response = java.net.http.HttpClient.newHttpClient().send(
+                    TemplateSyncClient.request(cfg, TemplateSyncClient.baseUrl(cfg) + "/api/v1/wrapper/backups/download?task="
+                                    + java.net.URLEncoder.encode(task.taskId, java.nio.charset.StandardCharsets.UTF_8) + "&name="
+                                    + java.net.URLEncoder.encode(task.backupName, java.nio.charset.StandardCharsets.UTF_8))
+                            .GET().build(),
+                    java.net.http.HttpResponse.BodyHandlers.ofFile(zip, java.nio.file.StandardOpenOption.WRITE,
+                            java.nio.file.StandardOpenOption.TRUNCATE_EXISTING));
+            if (response.statusCode() / 100 != 2) {
+                reportTaskResult(task, false, "Download rejected by master: HTTP " + response.statusCode());
+                return;
+            }
+            java.util.List<String> restored = de.kallifabio.cloud.master.backup.WorldArchive.restoreWorlds(
+                    zip, java.nio.file.Path.of("servers"), java.nio.file.Path.of("restore_safety"),
+                    java.nio.file.Path.of("restore_staging"), name -> managedServers.containsKey(name));
+            reportTaskResult(task, true, "restored " + restored);
+        } catch (IllegalStateException e) {
+            reportTaskResult(task, false, e.getMessage());
+        } finally {
+            java.nio.file.Files.deleteIfExists(zip);
+        }
+    }
+
+    private static String safeSegment(String value) {
+        if (value == null || value.isBlank() || value.contains("..") || value.contains("/") || value.contains("\\")) {
+            throw new IllegalArgumentException("Invalid path segment: " + value);
+        }
+        return value;
+    }
+
+    private void reportTaskResult(Message.WrapperTask task, boolean success, String message) {
+        if (!connected) {
+            return;
+        }
+        Message.WrapperTaskResult result = new Message.WrapperTaskResult();
+        result.taskId = task.taskId;
+        result.success = success;
+        result.message = message;
+        client.sendTCP(result);
     }
 
     private void handleServerCommand(Message.ServerCommand command) {
@@ -430,6 +529,11 @@ public class Wrapper {
                 return;
             }
 
+            if (!hostHasEnoughFreeMemory(serverName, groupName)) {
+                sendServerStatus(serverName, groupName, "START_REJECTED");
+                return;
+            }
+
             Serverprocess serverProcess = new Serverprocess(serverName, groupName, port, this);
             serverProcess.start();
             managedServers.put(serverName, serverProcess);
@@ -452,6 +556,30 @@ public class Wrapper {
             restartRetryCounts.remove(serverName);
         } finally {
             startInProgress.remove(serverName);
+        }
+    }
+
+    /**
+     * Eigene Messung vor dem Start, unabhaengig vom Heartbeat-Stand des Masters. Bei zu wenig freiem RAM wird der
+     * Start abgelehnt; der Master stellt ihn dann zurueck und waehlt spaeter neu (kein Crash, keine Strafe).
+     */
+    private boolean hostHasEnoughFreeMemory(String serverName, String groupName) {
+        try {
+            ConfigManager cfg = new ConfigManager();
+            if (!cfg.isHostMemoryCheckEnabled()) {
+                return true;
+            }
+            long required = Math.max(256, cfg.getRamForGroup(groupName));
+            long available = HostMemory.availableMb();
+            if (HostMemory.canStart(available, required, cfg.getWrapperMinFreeRamMb())) {
+                return true;
+            }
+            ConsoleScreenManager.printToTerminal(ConsoleColors.YELLOW + ConsoleColors.PREFIX + ConsoleColors.getCurrentTime()
+                    + " Start von " + serverName + " abgelehnt: nur " + available + "MB RAM frei, benoetigt "
+                    + (cfg.getWrapperMinFreeRamMb() + required / 2) + "MB");
+            return false;
+        } catch (Exception e) {
+            return true; // eine kaputte Messung darf nie Starts verhindern
         }
     }
 

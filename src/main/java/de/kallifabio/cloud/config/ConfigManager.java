@@ -215,6 +215,10 @@ public class ConfigManager {
             masterConfigData.set("CloudMaster.Recovery.Quarantine.Enabled", true);
             masterConfigData.set("CloudMaster.Recovery.Quarantine.FailureThreshold", 3);
             masterConfigData.set("CloudMaster.Recovery.Quarantine.AutoRestartQuarantined", false);
+            masterConfigData.set("CloudMaster.Recovery.CrashLoop.Enabled", true);
+            masterConfigData.set("CloudMaster.Recovery.CrashLoop.Threshold", 4);
+            masterConfigData.set("CloudMaster.Recovery.CrashLoop.WindowSeconds", 300);
+            masterConfigData.set("CloudMaster.Recovery.CrashLoop.AutoResumeMinutes", 0);
             masterConfigData.set("CloudMaster.Recovery.ServerHeartbeatTimeoutMs", 30000);
             masterConfigData.set("CloudMaster.Recovery.ServerStartingTimeoutMs", 120000);
             masterConfigData.set("CloudMaster.Recovery.WrapperPongTimeoutMs", 20000);
@@ -865,6 +869,107 @@ public class ConfigManager {
         return masterConfigData.getInt("CloudMaster.Recovery.Quarantine.FailureThreshold", 3);
     }
 
+    public boolean isOverloadProtectionEnabled() {
+        return masterConfigData.getBoolean("CloudMaster.Overload.Enabled", true);
+    }
+
+    public double getOverloadMaxCpuPercent() {
+        return Math.max(20.0, Math.min(100.0, masterConfigData.getDouble("CloudMaster.Overload.MaxCpuPercent", 85.0)));
+    }
+
+    public int getOverloadReserveRamMb() {
+        return Math.max(0, masterConfigData.getInt("CloudMaster.Overload.ReserveRamMb", 512));
+    }
+
+    public int getOverloadMaxConcurrentStarts() {
+        return Math.max(1, masterConfigData.getInt("CloudMaster.Overload.MaxConcurrentStartsPerWrapper", 2));
+    }
+
+    public int getOverloadDeferTimeoutSeconds() {
+        return Math.max(10, masterConfigData.getInt("CloudMaster.Overload.DeferTimeoutSeconds", 300));
+    }
+
+    /** Gemeinsames Geheimnis, mit dem sich Wrapper am Master anmelden. Wird beim ersten Start erzeugt. */
+    public String getWrapperToken() {
+        String token = masterConfigData.getString("CloudMaster.Network.WrapperToken", "");
+        return token == null ? "" : token.trim();
+    }
+
+    public boolean isWrapperTokenRequired() {
+        return masterConfigData.getBoolean("CloudMaster.Network.RequireWrapperToken", true);
+    }
+
+    public String getSchedulingStrategy() {
+        String value = masterConfigData.getString("CloudMaster.Scheduling.Strategy", "LEAST_LOAD");
+        return value == null ? "LEAST_LOAD" : value.trim().toUpperCase(java.util.Locale.ROOT);
+    }
+
+    public java.util.List<String> getGroupNodes(String groupName) {
+        return serverGroupsData.getStringList("ServerGroup." + groupName + ".Nodes");
+    }
+
+    public boolean isTemplateSyncEnabled() {
+        return masterConfigData.getBoolean("CloudWrapper.TemplateSync.Enabled", true);
+    }
+
+    public String getTemplateSyncBaseUrl() {
+        String value = masterConfigData.getString("CloudWrapper.TemplateSync.BaseUrl", "");
+        return value == null ? "" : value.trim();
+    }
+
+    public int getApiPort() {
+        return masterConfigData.getInt("CloudMaster.API.Port", 8081);
+    }
+
+    /** Tage, die Audit-Dateien aufbewahrt werden. 0 = nie loeschen. */
+    public int getAuditRetentionDays() {
+        return Math.max(0, masterConfigData.getInt("CloudMaster.API.Audit.RetentionDays", 30));
+    }
+
+    /** Modul-JARs muessen vor dem Laden per SHA-256 freigegeben werden (modules trust). */
+    public boolean isModuleTrustRequired() {
+        return masterConfigData.getBoolean("CloudMaster.Modules.RequireTrust", true);
+    }
+
+    public boolean isHostMemoryCheckEnabled() {
+        return masterConfigData.getBoolean("CloudWrapper.HostMemoryCheck", true);
+    }
+
+    /** Reserve, die auf dem Wrapper-Rechner tatsaechlich frei bleiben muss. */
+    public int getWrapperMinFreeRamMb() {
+        return Math.max(0, masterConfigData.getInt("CloudWrapper.MinFreeRamMb", 256));
+    }
+
+    public boolean isModulesEnabled() {
+        return masterConfigData.getBoolean("CloudMaster.Modules.Enabled", true);
+    }
+
+    /** 0 = keine automatischen Backups. */
+    public int getBackupAutoIntervalHours() {
+        return Math.max(0, masterConfigData.getInt("CloudMaster.Backup.AutoIntervalHours", 0));
+    }
+
+    public int getBackupKeepLast() {
+        return Math.max(1, masterConfigData.getInt("CloudMaster.Backup.KeepLast", 20));
+    }
+
+    public boolean isCrashLoopEnabled() {
+        return masterConfigData.getBoolean("CloudMaster.Recovery.CrashLoop.Enabled", true);
+    }
+
+    public int getCrashLoopThreshold() {
+        return Math.max(2, masterConfigData.getInt("CloudMaster.Recovery.CrashLoop.Threshold", 4));
+    }
+
+    public int getCrashLoopWindowSeconds() {
+        return Math.max(30, masterConfigData.getInt("CloudMaster.Recovery.CrashLoop.WindowSeconds", 300));
+    }
+
+    /** 0 = Gruppe bleibt pausiert, bis sie manuell freigegeben wird. */
+    public int getCrashLoopAutoResumeMinutes() {
+        return Math.max(0, masterConfigData.getInt("CloudMaster.Recovery.CrashLoop.AutoResumeMinutes", 0));
+    }
+
     public boolean isRecoveryAutoRestartQuarantined() {
         return masterConfigData.getBoolean("CloudMaster.Recovery.Quarantine.AutoRestartQuarantined", false);
     }
@@ -1200,6 +1305,33 @@ public class ConfigManager {
         }
         if (!masterConfigData.contains("CloudMaster.Recovery.Quarantine.AutoRestartQuarantined")) {
             masterConfigData.set("CloudMaster.Recovery.Quarantine.AutoRestartQuarantined", false);
+            changed = true;
+        }
+        if (!masterConfigData.contains("CloudMaster.Network.WrapperToken")) {
+            masterConfigData.set("CloudMaster.Network.WrapperToken", java.util.UUID.randomUUID().toString().replace("-", "") + java.util.UUID.randomUUID().toString().replace("-", ""));
+            masterConfigData.set("CloudMaster.Network.RequireWrapperToken", true);
+            masterConfigData.set("CloudMaster.Scheduling.Strategy", "LEAST_LOAD");
+            masterConfigData.set("CloudWrapper.TemplateSync.Enabled", true);
+            changed = true;
+        }
+        if (!masterConfigData.contains("CloudMaster.Overload.Enabled")) {
+            masterConfigData.set("CloudMaster.Overload.Enabled", true);
+            masterConfigData.set("CloudMaster.Overload.MaxCpuPercent", 85.0);
+            masterConfigData.set("CloudMaster.Overload.ReserveRamMb", 512);
+            masterConfigData.set("CloudMaster.Overload.MaxConcurrentStartsPerWrapper", 2);
+            masterConfigData.set("CloudMaster.Overload.DeferTimeoutSeconds", 300);
+            changed = true;
+        }
+        if (!masterConfigData.contains("CloudMaster.Backup.KeepLast")) {
+            masterConfigData.set("CloudMaster.Backup.AutoIntervalHours", 0);
+            masterConfigData.set("CloudMaster.Backup.KeepLast", 20);
+            changed = true;
+        }
+        if (!masterConfigData.contains("CloudMaster.Recovery.CrashLoop.Enabled")) {
+            masterConfigData.set("CloudMaster.Recovery.CrashLoop.Enabled", true);
+            masterConfigData.set("CloudMaster.Recovery.CrashLoop.Threshold", 4);
+            masterConfigData.set("CloudMaster.Recovery.CrashLoop.WindowSeconds", 300);
+            masterConfigData.set("CloudMaster.Recovery.CrashLoop.AutoResumeMinutes", 0);
             changed = true;
         }
         if (!masterConfigData.contains("CloudMaster.Recovery.ServerHeartbeatTimeoutMs")) {

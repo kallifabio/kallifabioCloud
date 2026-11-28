@@ -142,7 +142,7 @@ java -jar target/*.jar --wrapper
 ```bash
 java -jar target/*.jar --wrapper
 ```
-3. `CloudMaster.Network.ConnectHost` auf beiden Wrappern auf die Master-IP setzen.
+3. `CloudMaster.Network.ConnectHost` auf beiden Wrappern auf die Master-IP setzen. Zusaetzlich `CloudMaster.Network.WrapperToken` aus der Master-Config in die Config jedes Wrappers kopieren, sonst lehnt der Master die Registrierung ab. Templates holt sich ein Wrapper auf einem anderen Rechner automatisch vom Master (siehe "Betrieb & Ausfallsicherheit").
 4. Pro Wrapper den erreichbaren Route-Host automatisch erkennen lassen oder fest setzen:
 ```yml
 CloudWrapper:
@@ -168,6 +168,110 @@ Bei `auto` gilt: Single-Host bindet auf `127.0.0.1`, Multi-Host-Backends binden 
 reloadconfig
 networkdoctor --fix
 ```
+
+---
+
+## Betrieb & Ausfallsicherheit
+
+### Crash-Loop-Schutz
+Stuerzen Server einer Gruppe immer wieder ab (Ersatzserver bekommen neue Namen, die Einzel-Quarantaene greift dann nicht), wird die **Gruppe** pausiert: kein Autoscaling, keine Ersatzserver, Starts werden blockiert. Spieler werden weiterhin in die Lobby verschoben.
+```yml
+CloudMaster.Recovery.CrashLoop:
+  Enabled: true
+  Threshold: 4          # Abstuerze ...
+  WindowSeconds: 300    # ... in diesem Zeitfenster
+  AutoResumeMinutes: 0  # 0 = nur manuell freigeben
+```
+Konsole: `crashloop` (zeigt pausierte Gruppen), `crashloop resume <gruppe>` · API: `POST /api/v1/recovery/crashloop/resume` · Zustand unter `GET /api/v1/recovery/state`.
+Beim Pausieren entsteht ein CRITICAL-Alert (Dashboard und Webhook, `CloudMaster.Alerts.WebhookUrl`), danach alle 10 Minuten eine Erinnerung, solange die Gruppe pausiert bleibt.
+
+### Backups (Cloud-Daten, Templates, Welten)
+```text
+backup create full                      # config, templates, data
+backup create templates [gruppe]        # alle oder ein Template
+backup create worlds <gruppe> <server>  # alle Welten (level.dat) eines Servers
+backup list
+backup restore <datei>                  # Templates/Welten zurueckspielen
+backup delete <datei>
+```
+`restore` legt vorher eine Sicherheitskopie unter `restore_safety/<zeit>/` an und verweigert Welten laufender Server (erst stoppen). Config/Daten eines Voll-Backups werden nie automatisch ueberschrieben, dafuer `POST /api/v1/backups/restore-staging` nutzen. Aufbewahrung und Zeitplan:
+```yml
+CloudMaster.Backup:
+  AutoIntervalHours: 0   # >0 = Templates automatisch sichern
+  KeepLast: 20
+```
+Templates und Cloud-Daten werden auf dem Dateisystem des Masters gesichert. **Welten von Servern auf anderen Rechnern** packt der Wrapper selbst und laedt das Archiv ueber die Wrapper-API zum Master hoch (Auth: Wrapper-Token); der Restore laeuft umgekehrt, mit Sicherheitskopie auf dem Wrapper. Das passiert asynchron: `backup create worlds <gruppe> <server> [wrapper]` bzw. `backup restore <datei> [wrapper]` melden eine Task-ID, Status mit `backup tasks` oder `GET /api/v1/backups/tasks?id=`. Die Wrapper-ID wird aus dem laufenden Server erkannt oder per Parameter `wrapper` mitgegeben.
+
+### API-Keys, Rollen (RBAC) und Audit-Log
+Neben den vier Keys aus der Config gibt es benannte Keys (nur als SHA-256-Hash gespeichert, der Klartext wird einmal angezeigt) und eigene Rollen mit expliziten Permissions, z.B. fuer ein Lobby-Plugin, das keinen ADMIN-Key braucht.
+```text
+apikey role lobby-plugin read,players.write,selectors.*
+apikey create lobby-1 lobby-plugin 90     # 90 Tage gueltig
+apikey revoke lobby-1
+apikey rotate lobby-1                     # neuer Key, der alte ist sofort ungueltig
+```
+Dasselbe per REST (OWNER-Key noetig, `CloudMaster.API.OwnerKey` setzen): `GET/POST /api/v1/auth/keys`, `POST /api/v1/auth/keys/revoke`, `GET/POST /api/v1/auth/roles`, `POST /api/v1/auth/roles/delete`. Bekannte Permissions: `read, servers.control, wrappers.drain, alerts.clear, webhook.test, console.send, backups.create, backups.restore, recovery.manage, groups.manage, templates.manage, config.write, files.write, players.write, selectors.write, permissions.manage, modules.manage, audit.read, keys.manage, admin` (Wildcards `*` und `servers.*`).
+
+Jeder schreibende Request und jeder Auth-Fehler landet mit Key-Name, Rolle, IP, Pfad und Status im Audit-Log (`logs/audit/audit-<datum>.jsonl`, abrufbar ueber `GET /api/v1/audit/log?actor=&method=&minStatus=&path=&limit=`). Es werden nie Keys oder Request-Bodies protokolliert. Auch lesende Zugriffe auf Keys, Rollen, Audit-Log, Config, Dateien, Backups und Template-Downloads werden protokolliert. Aufbewahrung: `CloudMaster.API.Audit.RetentionDays` (Standard 30, `0` = nie loeschen). Benannte Keys mit Ablaufdatum warnen 7 Tage vorher (Log, Event `API_KEY_EXPIRING`, Alert) und lassen sich per `apikey rotate` bzw. `POST /api/v1/auth/keys/rotate` erneuern.
+
+### Prometheus
+`GET /metrics` (alias `/api/v1/metrics/prometheus`), Auth mit `Authorization: Bearer <key>` (ein VIEWER-Key reicht):
+```yml
+scrape_configs:
+  - job_name: kallicloud
+    metrics_path: /metrics
+    authorization: { credentials: "<viewer-key>" }
+    static_configs: [{ targets: ["master:8081"] }]
+```
+Metriken: Server (Spieler, TPS, CPU, RAM, Disk/Netz), Gruppen (Server, Spieler, Abstuerze, Crash-Loop-Pause), Wrapper (CPU, RAM, Server, Health), zurueckgestellte Starts, API-Requests nach Methode/Statusklasse.
+
+### Ueberlastschutz
+Ein Wrapper bekommt nur dann einen neuen Server, wenn CPU unter dem Limit liegt, nach dem Start noch RAM-Reserve frei bleibt und nicht schon zu viele Server gleichzeitig hochfahren. Passt gerade kein Wrapper, wird der Start **zurueckgestellt** und alle 3 s erneut versucht (statt verworfen).
+```yml
+CloudMaster.Overload:
+  Enabled: true
+  MaxCpuPercent: 85
+  ReserveRamMb: 512            # auf kleinen Wrappern hoechstens 1/8 des RAM
+  MaxConcurrentStartsPerWrapper: 2
+  DeferTimeoutSeconds: 300
+```
+Zusaetzlich misst der **Wrapper** vor jedem Start den tatsaechlich freien RAM (`MemAvailable` unter Linux). Sind weniger als `MinFreeRamMb` plus die Haelfte des Server-RAM frei, lehnt er den Start ab (`START_REJECTED`); der Master stellt ihn zurueck, sperrt diesen Wrapper fuer 60 s und zaehlt es nicht als Absturz.
+```yml
+CloudWrapper:
+  HostMemoryCheck: true
+  MinFreeRamMb: 256
+```
+
+### Multi-Node
+- **Wrapper-Token:** Wrapper melden sich mit `CloudMaster.Network.WrapperToken` an (wird beim ersten Start erzeugt). Ohne passenden Token lehnt der Master die Registrierung ab und meldet `WRAPPER_AUTH_FAILED`. Abschaltbar mit `RequireWrapperToken: false` (nicht empfohlen).
+- **Template-Sync:** Ein Wrapper-Prozess auf einem anderen Rechner laedt Templates vor dem Start vom Master (`/api/v1/wrapper/templates/*`, Auth ueber den Wrapper-Token) und nur, wenn sich das Template geaendert hat. Bei TLS mit selbstsigniertem Zertifikat `CloudWrapper.TemplateSync.BaseUrl` setzen; `CloudWrapper.TemplateSync.Enabled: false` schaltet es ab. Im Combined-Modus entfaellt der Sync.
+- **Scheduling:** `CloudMaster.Scheduling.Strategy`: `LEAST_LOAD` (Standard), `SPREAD` (Server einer Gruppe auf moeglichst viele Nodes) oder `PACK` (vollsten passenden Node zuerst). Pro Gruppe kann `ServerGroup.<Name>.Nodes: [wrapper-1, wrapper-2]` die erlaubten Wrapper einschraenken (leer = alle).
+- Weltdaten bleiben auf dem Node des Servers. Welt-Backups und -Restores laufen ueber den jeweiligen Wrapper (siehe Backups).
+
+### Module
+Erweiterungen ohne Core-Aenderung: JAR nach `modules/`, darin eine `module.json` (`name`, `version`, `main`, optional `depends`) und eine Klasse, die `de.kallifabio.cloud.module.CloudModule` erweitert. Ueber `context()` registriert ein Modul Befehle, REST-Routen (`/api/v1/modules/<name>/<pfad>`), Event-Listener und Timer; alles wird beim Deaktivieren automatisch entfernt. Verwaltung: `modules list|reload|trust <n>|enable <n>|disable <n>`, `GET /api/v1/modules`.
+
+**Sicherheit:** Ein Modul laeuft mit den Rechten der Cloud, eine echte Sandbox gibt es in der JVM nicht. Deshalb wird ein JAR erst geladen, nachdem du es mit `modules trust <name>` freigegeben hast (SHA-256 in `modules/trusted-hashes.txt`; wird die Datei veraendert, ist die Freigabe weg; `CloudMaster.Modules.RequireTrust: false` schaltet das ab). Zusaetzlich darf ein Modul nur die Cloud-APIs benutzen, die es in `module.json` unter `capabilities` (`commands`, `routes`, `events`, `scheduler`) deklariert hat. Eine lauffaehige Vorlage liegt in `examples/hello-module/`.
+
+### Syncproxy, Netzwerk-Wartung, Cloudflare-DNS
+- Das BungeeSystem-Plugin uebernimmt MOTD, Slot-Anzeige (netzwerkweite Spielerzahl, optional Fake-Slots) und Wartungsmodus aus der Cloud (`syncproxy.enabled`). Alle Proxys antworten dadurch identisch.
+- Netzwerkweite Wartung: `networkmaintenance on|off|add <name|uuid>|remove <name|uuid>` (alias `maintenance`) oder `POST /api/v1/network/maintenance`. Auf die Proxys kommen nur Whitelist-Eintraege oder Spieler mit `cloud.maintenance.bypass`.
+- **Lobby-Fallback-Kette:** Wird ein Spieler von seinem Server gekickt (Absturz, Neustart), leitet das Plugin ihn durch `fallback.chain` (Servernamen oder `group:Lobby`) weiter, mit Schleifenschutz (`max-hops`) und Ausnahmen fuer Bans (`ignore-reasons`).
+- **Cloudflare-DNS** (eingebautes Modul): haelt einen A-Record auf die oeffentlichen IPs aller Proxys, die online sind. Es werden nur Records angefasst, die die Cloud selbst angelegt hat.
+```yml
+CloudMaster.Cloudflare:
+  Enabled: false
+  ApiToken: ""      # Token mit Zone.DNS:Edit fuer genau diese Zone
+  ZoneId: ""
+  RecordName: "mc.example.com"
+  PublicIp: ""      # optional, wenn Wrapper nur private Adressen melden
+  PublicIpv6: ""    # optional, feste IPv6 (AAAA-Record)
+  Srv:
+    Enabled: false  # _minecraft._tcp.<RecordName> mit dem Port jedes Proxys
+  Ttl: 60
+  SyncSeconds: 30
+```
+Konsole: `cloudflare status|sync`. Verwaltet A-, AAAA- und (optional) SRV-Records; die API-Aufrufe sind gegen einen Stub-Server getestet, noch nicht gegen ein echtes Cloudflare-Konto.
 
 ---
 

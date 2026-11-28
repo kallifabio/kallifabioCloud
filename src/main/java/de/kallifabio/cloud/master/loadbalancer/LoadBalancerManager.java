@@ -274,24 +274,69 @@ public class LoadBalancerManager {
 
     public WrapperConnection getBestWrapperForServer(String groupName) {
         int requiredMemory = Math.max(256, master.getConfigManager().getRamForGroup(groupName));
+        Comparator<WrapperConnection> order = schedulingOrder(groupName, requiredMemory);
         Optional<WrapperConnection> candidate = master.getConnectedWrappers().values().stream()
+                .filter(w -> isNodeAllowed(w, groupName))
                 .filter(w -> canScheduleOnWrapper(w, requiredMemory))
                 .filter(w -> !isWrapperDraining(w.getWrapperId()))
-                .min(Comparator.comparingDouble(w -> calculateWrapperScore(w, requiredMemory)));
+                .min(order);
         if (candidate.isPresent()) {
             return candidate.get();
         }
 
         // Fallback if all wrappers are draining, to avoid deadlock.
         return master.getConnectedWrappers().values().stream()
+                .filter(w -> isNodeAllowed(w, groupName))
                 .filter(w -> canScheduleOnWrapper(w, requiredMemory))
                 .min(Comparator.comparingDouble(w -> calculateWrapperScore(w, requiredMemory) + 0.25))
                 .orElse(null);
     }
 
+    /**
+     * Darf die Gruppe auf diesem Wrapper laufen? Eine leere {@code ServerGroup.X.Nodes}-Liste erlaubt alle
+     * Wrapper; sonst nur die dort genannten Wrapper-IDs (z.B. Proxys nur auf dem Edge-Node).
+     */
+    public boolean isNodeAllowed(WrapperConnection wrapper, String groupName) {
+        if (wrapper == null) {
+            return false;
+        }
+        java.util.List<String> nodes = master.getConfigManager().getGroupNodes(groupName);
+        return nodes == null || nodes.isEmpty()
+                || nodes.stream().anyMatch(id -> id != null && id.trim().equalsIgnoreCase(wrapper.getWrapperId()));
+    }
+
+    /**
+     * Wrapper-Auswahl nach {@code CloudMaster.Scheduling.Strategy}:
+     * LEAST_LOAD (Standard) = geringste Auslastung, SPREAD = Server einer Gruppe auf moeglichst viele Nodes
+     * verteilen (Ausfallsicherheit), PACK = vollsten passenden Node zuerst fuellen (Nodes sparen).
+     */
+    private Comparator<WrapperConnection> schedulingOrder(String groupName, int requiredMemory) {
+        Comparator<WrapperConnection> byScore = Comparator.comparingDouble(w -> calculateWrapperScore(w, requiredMemory));
+        return switch (master.getConfigManager().getSchedulingStrategy()) {
+            case "SPREAD" -> Comparator.<WrapperConnection>comparingLong(w -> countGroupOn(w, groupName)).thenComparing(byScore);
+            case "PACK" -> Comparator.<WrapperConnection>comparingDouble(w -> -w.getMemoryUsagePercentage()).thenComparing(byScore);
+            default -> byScore;
+        };
+    }
+
+    private long countGroupOn(WrapperConnection wrapper, String groupName) {
+        return master.getRunningServers().values().stream()
+                .filter(s -> wrapper.getWrapperId().equalsIgnoreCase(s.wrapperId)
+                        && groupName.equalsIgnoreCase(s.groupName)
+                        && !"OFFLINE".equalsIgnoreCase(s.status) && !"FAILED".equalsIgnoreCase(s.status))
+                .count();
+    }
+
     private boolean canScheduleOnWrapper(WrapperConnection wrapper, int requiredMemory) {
-        return wrapper != null
-                && wrapper.isHealthy()
+        if (wrapper == null) {
+            return false;
+        }
+        var guard = master.getOverloadGuard();
+        if (guard != null) {
+            return guard.canAccept(wrapper, getEffectiveAvailableMemory(wrapper), requiredMemory,
+                    master.getRunningServers().values());
+        }
+        return wrapper.isHealthy()
                 && getEffectiveAvailableMemory(wrapper) >= requiredMemory
                 && wrapper.getCpuUsage() < 98.0;
     }

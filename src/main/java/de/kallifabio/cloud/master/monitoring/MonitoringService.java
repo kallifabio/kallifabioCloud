@@ -212,6 +212,11 @@ public class MonitoringService {
         consecutiveBreaches.remove(key);
     }
 
+    /** Alert fuer andere Master-Komponenten: erscheint im Dashboard und geht (bei WARNING/CRITICAL) an den Webhook. */
+    public void raiseAlert(String severity, String componentType, String componentId, String message) {
+        createAlert(severity, componentType, componentId, message);
+    }
+
     private void createAlert(String severity, String componentType, String componentId, String message) {
         String componentKey = componentType + ":" + componentId;
         String signature = componentKey + "|" + message;

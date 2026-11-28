@@ -228,6 +228,7 @@ public class Serverprocess {
     }
 
     private void runStartupPreflight(File serverDir) throws IOException {
+        TemplateSyncClient.syncIfRemote(configManager, groupName, configManager.isTemplateTestingMode());
         ensureTemplateDirectories();
         resolveLaunchPlan(serverDir);
     }
