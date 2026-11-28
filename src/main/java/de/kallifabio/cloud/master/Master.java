@@ -29,6 +29,9 @@ import de.kallifabio.cloud.master.permissions.PermissionGroup;
 import de.kallifabio.cloud.master.permissions.PermissionEnforcer;
 import de.kallifabio.cloud.master.permissions.PermissionSyncService;
 import de.kallifabio.cloud.master.queue.PlayerQueueManager;
+import de.kallifabio.cloud.master.overload.OverloadGuard;
+import de.kallifabio.cloud.module.ModuleManager;
+import de.kallifabio.cloud.master.recovery.CrashLoopGuard;
 import de.kallifabio.cloud.master.recovery.IncidentReportService;
 import de.kallifabio.cloud.master.scaling.AutoScalingManager;
 import de.kallifabio.cloud.master.template.TemplateManager;
@@ -69,6 +72,11 @@ public class Master {
     private ServerLifecycleOrchestrator lifecycleOrchestrator;
     private IncidentReportService incidentReportService;
     private BackupManager backupManager;
+    private final de.kallifabio.cloud.master.backup.RemoteBackupTasks remoteBackupTasks = new de.kallifabio.cloud.master.backup.RemoteBackupTasks();
+    private CrashLoopGuard crashLoopGuard;
+    private OverloadGuard overloadGuard;
+    private ModuleManager moduleManager;
+    private NetworkMaintenance networkMaintenance;
     private ScheduledExecutorService executorService;
 
     // Connected Wrappers Management
@@ -115,7 +123,19 @@ public class Master {
         this.eventTimelineService = new EventTimelineService();
         this.lifecycleOrchestrator = new ServerLifecycleOrchestrator(eventTimelineService);
         this.incidentReportService = new IncidentReportService(eventTimelineService);
-        this.backupManager = new BackupManager(eventTimelineService);
+        this.backupManager = new BackupManager(eventTimelineService, name -> {
+            ServerInstance si = runningServers.get(name);
+            return si != null && !"OFFLINE".equalsIgnoreCase(si.status) && !"FAILED".equalsIgnoreCase(si.status);
+        });
+        this.crashLoopGuard = new CrashLoopGuard(configManager, eventTimelineService,
+                (component, id, message) -> {
+                    if (monitoringService != null) {
+                        monitoringService.raiseAlert("CRITICAL", component, id, message);
+                    }
+                });
+        this.overloadGuard = new OverloadGuard(configManager, eventTimelineService);
+        this.moduleManager = new ModuleManager(this);
+        this.networkMaintenance = new NetworkMaintenance(configManager, eventTimelineService);
 
         // Lade Port-Konfiguration aus Config
         this.FIRST_PROXY_PORT = configManager.getFirstProxyPort();
@@ -252,6 +272,8 @@ public class Master {
         kryo.register(Message.APIResponse.class);
 
         // Arrays für byte[]
+        kryo.register(Message.WrapperTask.class);
+        kryo.register(Message.WrapperTaskResult.class);
         kryo.register(byte[].class);
     }
 
@@ -363,6 +385,13 @@ public class Master {
     }
 
     private void handleMessage(Connection connection, Object object) {
+        if (object instanceof Message.WrapperTaskResult result) {
+            remoteBackupTasks.complete(result.taskId, result.success, result.message, null);
+            if (!result.success) {
+                CentralLogger.warn("Backup", "Wrapper-Auftrag " + result.taskId + " fehlgeschlagen: " + result.message);
+            }
+            return;
+        }
         if (object instanceof Message.WrapperRegister) {
             handleWrapperRegister(connection, (Message.WrapperRegister) object);
         } else if (object instanceof Message.WrapperHeartbeat) {
@@ -437,7 +466,34 @@ public class Master {
         }
     }
 
+    /** Vergleich in konstanter Zeit, damit der Token nicht per Timing erraten werden kann. */
+    private boolean isWrapperTokenValid(String presented) {
+        if (!configManager.isWrapperTokenRequired()) {
+            return true;
+        }
+        String expected = configManager.getWrapperToken();
+        if (expected.isEmpty() || presented == null) {
+            return false;
+        }
+        return java.security.MessageDigest.isEqual(
+                expected.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                presented.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
     private void handleWrapperRegister(Connection connection, Message.WrapperRegister message) {
+        if (!isWrapperTokenValid(message.token)) {
+            String remote = connection.getRemoteAddressTCP() == null ? "unknown" : connection.getRemoteAddressTCP().toString();
+            CentralLogger.warn("Security", "Wrapper-Registrierung abgelehnt (falscher oder fehlender Token): "
+                    + message.wrapperId + " von " + remote);
+            eventTimelineService.publish("WRAPPER_AUTH_FAILED", "wrapper:" + message.wrapperId, "CRITICAL",
+                    "Wrapper registration rejected: invalid token", Map.of("wrapperId", String.valueOf(message.wrapperId), "remote", remote));
+            Message.WrapperRegisterAck denied = new Message.WrapperRegisterAck();
+            denied.masterId = masterId;
+            denied.success = false;
+            connection.sendTCP(denied);
+            connection.close();
+            return;
+        }
         WrapperConnection wrapper = new WrapperConnection(
                 message.wrapperId,
                 connection,
@@ -534,6 +590,11 @@ public class Master {
                     " Wiederhergestellt nach Reconnect: " + message.serverName + " (" + message.groupName + ")");
         }
 
+        if ("START_REJECTED".equalsIgnoreCase(message.status)) {
+            handleStartRejected(connection, instance, message);
+            return;
+        }
+
         if (instance != null) {
             if (message.playerCount >= 0) {
                 instance.playerCount = Math.max(0, message.playerCount);
@@ -581,6 +642,25 @@ public class Master {
                 }
                 cleanupStoppedServer(instance, restarting);
             }
+        }
+    }
+
+    /** Der Wrapper hat den Start mangels echtem freien RAM abgelehnt: kein Absturz, sondern zurueckstellen. */
+    private void handleStartRejected(Connection connection, ServerInstance instance, Message.ServerStatusMessage message) {
+        WrapperConnection wrapper = connectedWrappers.get(connection.getID());
+        String wrapperId = wrapper != null ? wrapper.wrapperId : (instance != null ? instance.wrapperId : "unknown");
+        overloadGuard.markWrapperRejected(wrapperId, 60_000L);
+        ConsoleScreenManager.printToTerminal(ConsoleColors.YELLOW + ConsoleColors.PREFIX + ConsoleColors.getCurrentTime()
+                + " Wrapper " + wrapperId + " hat den Start von " + message.serverName + " wegen zu wenig freiem RAM abgelehnt");
+        eventTimelineService.publish("SERVER_START_REJECTED", "wrapper:" + wrapperId, "WARNING",
+                "Wrapper rejected start: not enough free host memory",
+                Map.of("server", String.valueOf(message.serverName), "wrapper", wrapperId));
+        if (instance != null) {
+            loadBalancerManager.releaseServerReservation(instance.serverName);
+            cleanupStoppedServer(instance, false);
+        }
+        if (message.groupName != null && !message.groupName.isBlank()) {
+            overloadGuard.defer(message.serverName, message.groupName);
         }
     }
 
@@ -890,7 +970,7 @@ public class Master {
         }
     }
 
-    private boolean isProxyGroup(String groupName) {
+    public boolean isProxyGroup(String groupName) {
         if (groupName == null) {
             return false;
         }
@@ -1029,6 +1109,33 @@ public class Master {
             cleanupPendingSocialRequests();
         }, 60, 60, TimeUnit.SECONDS);
 
+        executorService.scheduleWithFixedDelay(() -> {
+            try {
+                crashLoopGuard.remindPausedGroups();
+            } catch (Exception ignored) {
+            }
+        }, 60, 60, TimeUnit.SECONDS);
+
+        executorService.scheduleWithFixedDelay(() -> {
+            try {
+                processDeferredStarts();
+            } catch (Exception e) {
+                CentralLogger.warn("Overload", "Deferred start processing failed: " + e.getMessage());
+            }
+        }, 5, 3, TimeUnit.SECONDS);
+
+        int autoBackupHours = configManager.getBackupAutoIntervalHours();
+        if (autoBackupHours > 0) {
+            executorService.scheduleAtFixedRate(() -> {
+                try {
+                    backupManager.createBackup(BackupManager.SCOPE_TEMPLATES, null, null, "auto", false);
+                    backupManager.pruneBackups(configManager.getBackupKeepLast());
+                } catch (Exception e) {
+                    CentralLogger.warn("Backup", "Automatisches Backup fehlgeschlagen: " + e.getMessage());
+                }
+            }, autoBackupHours, autoBackupHours, TimeUnit.HOURS);
+        }
+
         executorService.scheduleAtFixedRate(() -> {
             int removed = playerSessionManager.cleanupExpiredSessions();
             if (removed > 0) {
@@ -1041,6 +1148,12 @@ public class Master {
         executorService.schedule(() -> {
             autoStartServers();
         }, autoStartDelay, TimeUnit.SECONDS);
+
+        if (configManager.isModulesEnabled()) {
+            moduleManager.registerBuiltIn("CloudflareDns", "1.0", "Haelt A-Records der Proxys bei Cloudflare aktuell",
+                    new de.kallifabio.cloud.module.builtin.CloudflareDnsModule());
+            moduleManager.loadAll();
+        }
 
         ConsoleScreenManager.printToTerminal(ConsoleColors.PREFIX + ConsoleColors.getCurrentTime() +
                 " Enterprise-Services gestartet (Auto-Start in " + autoStartDelay + "s)");
@@ -1215,6 +1328,12 @@ public class Master {
             server.failureCount = failures;
             lifecycleOrchestrator.transition(server, ServerLifecycleState.FAILED, server.lastFailureReason);
             incidentReportService.createIncident(this, server, server.lastFailureReason);
+            boolean groupPausedNow = crashLoopGuard.recordCrash(server.groupName, server.serverName);
+            if (groupPausedNow || crashLoopGuard.isPaused(server.groupName)) {
+                // Crash-Loop: keinen Ersatz starten, sonst geht die Schleife endlos weiter.
+                transferPlayersFromFailedServer(server);
+                return;
+            }
             if (isQuarantineBlockingEnabled() && failures >= getFailureQuarantineThreshold()) {
                 server.quarantined = true;
                 lifecycleOrchestrator.transition(server, ServerLifecycleState.QUARANTINED,
@@ -1331,9 +1450,30 @@ public class Master {
             restartRetryCounts.remove(serverName);
             return;
         }
+        if (crashLoopGuard.isPaused(groupName)) {
+            ConsoleScreenManager.printToTerminal(ConsoleColors.RED + ConsoleColors.PREFIX +
+                    ConsoleColors.getCurrentTime() + " Start blockiert: Gruppe " + groupName +
+                    " ist wegen eines Crash-Loops pausiert (crashloop resume " + groupName + ")");
+            eventTimelineService.publish("SERVER_START_BLOCKED", "server:" + serverName, "CRITICAL",
+                    "Start blocked: group paused by crash-loop guard", Map.of("server", serverName, "group", groupName));
+            restartInProgress.remove(serverName);
+            restartRetryCounts.remove(serverName);
+            return;
+        }
         int requiredRam = Math.max(256, configManager.getRamForGroup(groupName));
         WrapperConnection bestWrapper = loadBalancerManager.getBestWrapperForServer(groupName);
 
+        if (bestWrapper == null && overloadGuard.isEnabled() && canFitOnAnyWrapperEventually(requiredRam, groupName)) {
+            // Wrapper sind nur gerade ausgelastet: Start zurueckstellen statt aufgeben.
+            if (overloadGuard.defer(serverName, groupName)) {
+                ConsoleScreenManager.printToTerminal(ConsoleColors.YELLOW + ConsoleColors.PREFIX +
+                        ConsoleColors.getCurrentTime() + " Alle Wrapper ausgelastet - Start von " + serverName +
+                        " wird zurueckgestellt");
+            }
+            restartInProgress.remove(serverName);
+            restartRetryCounts.remove(serverName);
+            return;
+        }
         if (bestWrapper == null) {
             ConsoleScreenManager.printToTerminal(ConsoleColors.PREFIX + ConsoleColors.getCurrentTime() +
                     " FEHLER: Kein verfügbarer Wrapper für Server " + serverName);
@@ -1504,6 +1644,9 @@ public class Master {
                     " Server erfolgreich geschlossen");
         }
 
+        if (moduleManager != null) {
+            moduleManager.unloadAll();
+        }
         if (dataStore != null) {
             dataStore.shutdown();
         }
@@ -1550,8 +1693,146 @@ public class Master {
     public Map<String, Integer> getRestartRetryCounts() { return new HashMap<>(restartRetryCounts); }
     public Map<String, Integer> getServerFailureCounts() { return new HashMap<>(serverFailureCounts); }
 
+    public CrashLoopGuard getCrashLoopGuard() { return crashLoopGuard; }
+    public de.kallifabio.cloud.master.backup.RemoteBackupTasks getRemoteBackupTasks() { return remoteBackupTasks; }
+
+    /**
+     * Welt-Backup eines Servers: liegt der Serverordner auf diesem Rechner, wird direkt gepackt; sonst bekommt der
+     * Wrapper des Servers einen Auftrag (asynchron, Ergebnis ueber die Task-ID).
+     */
+    public Map<String, Object> backupWorlds(String group, String server, String wrapperId, String name) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        boolean local = group != null && server != null && java.nio.file.Files.isDirectory(java.nio.file.Path.of("servers", group, server));
+        if (local) {
+            flushWorldsOfRunningServer(server);
+            result.put("mode", "local");
+            result.put("backup", backupManager.createBackup(BackupManager.SCOPE_WORLDS, group, server, name, false));
+            backupManager.pruneBackups(configManager.getBackupKeepLast());
+            return result;
+        }
+        String target = wrapperId != null && !wrapperId.isBlank() ? wrapperId : findWrapperIdOfServer(server);
+        if (target == null) {
+            throw new IllegalArgumentException("Server directory not found on the master and no wrapper known for "
+                    + server + " - pass the wrapper id");
+        }
+        result.put("mode", "remote");
+        result.put("task", startRemoteWorldTask("BACKUP_WORLDS", target, group, server, null).toMap());
+        return result;
+    }
+
+    /**
+     * Laeuft der Server, wird vor dem Packen {@code save-all flush} ausgefuehrt, damit die Dateien konsistent auf der
+     * Platte liegen (und eine neue Welt ihre level.dat bekommt). Nur fuer Server auf diesem Rechner moeglich.
+     */
+    private void flushWorldsOfRunningServer(String serverName) {
+        ServerInstance instance = runningServers.get(serverName);
+        if (instance == null || !"ONLINE".equalsIgnoreCase(instance.status) || isProxyGroup(instance.groupName)) {
+            return;
+        }
+        if (ConsoleScreenManager.sendCommandToServer(serverName, "save-all flush")) {
+            try {
+                Thread.sleep(4000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    /** Restore eines Worlds-Backups lokal oder (wenn der Server auf einem anderen Rechner liegt) per Wrapper-Auftrag. */
+    public Map<String, Object> restoreBackup(String backupName, String wrapperId) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        var worldTarget = backupManager.worldTarget(backupName);
+        boolean remote = worldTarget.isPresent()
+                && !java.nio.file.Files.isDirectory(java.nio.file.Path.of("servers", worldTarget.get()[0], worldTarget.get()[1]));
+        if (!remote) {
+            result.put("mode", "local");
+            result.putAll(backupManager.restoreApply(backupName));
+            return result;
+        }
+        String group = worldTarget.get()[0];
+        String server = worldTarget.get()[1];
+        String target = wrapperId != null && !wrapperId.isBlank() ? wrapperId : findWrapperIdOfServer(server);
+        if (target == null) {
+            throw new IllegalArgumentException("Server " + server + " is not on this machine and no wrapper is known - pass the wrapper id");
+        }
+        ServerInstance running = runningServers.get(server);
+        if (running != null && !"OFFLINE".equalsIgnoreCase(running.status) && !"FAILED".equalsIgnoreCase(running.status)) {
+            throw new IllegalStateException("Server " + server + " is running - stop it before restoring its world");
+        }
+        result.put("mode", "remote");
+        result.put("task", startRemoteWorldTask("RESTORE_WORLDS", target, group, server, backupName).toMap());
+        return result;
+    }
+
+    /** Welches Wrapper-ID gehoert zu diesem Server? (null = unbekannt) */
+    public String findWrapperIdOfServer(String serverName) {
+        ServerInstance instance = runningServers.get(serverName);
+        return instance == null ? null : instance.wrapperId;
+    }
+
+    /**
+     * Schickt einen Welt-Backup/-Restore-Auftrag an einen Wrapper auf einem anderen Rechner. Der Wrapper packt bzw.
+     * entpackt lokal und uebertraegt das Archiv ueber die Wrapper-API des Masters.
+     */
+    public de.kallifabio.cloud.master.backup.RemoteBackupTasks.Task startRemoteWorldTask(
+            String type, String wrapperId, String group, String server, String backupName) {
+        WrapperConnection target = connectedWrappers.values().stream()
+                .filter(w -> w.wrapperId.equalsIgnoreCase(wrapperId)).findFirst().orElse(null);
+        if (target == null) {
+            throw new IllegalArgumentException("Wrapper not connected: " + wrapperId);
+        }
+        var task = remoteBackupTasks.start(type, target.wrapperId, group, server, backupName);
+        Message.WrapperTask message = new Message.WrapperTask();
+        message.taskId = task.id;
+        message.type = type;
+        message.group = group;
+        message.server = server;
+        message.backupName = backupName;
+        target.connection.sendTCP(message);
+        eventTimelineService.publish("BACKUP_REMOTE_TASK", "wrapper:" + target.wrapperId, "INFO",
+                type + " requested for " + group + "/" + server, Map.of("task", task.id, "wrapper", target.wrapperId));
+        return task;
+    }
+    public OverloadGuard getOverloadGuard() { return overloadGuard; }
+    public ModuleManager getModuleManager() { return moduleManager; }
+    public NetworkMaintenance getNetworkMaintenance() { return networkMaintenance; }
+
+    /** True, wenn mindestens ein gesunder, nicht drainender Wrapper den Server grundsaetzlich aufnehmen koennte. */
+    private boolean canFitOnAnyWrapperEventually(int requiredRam, String groupName) {
+        return connectedWrappers.values().stream()
+                .anyMatch(w -> w.isHealthy()
+                        && !loadBalancerManager.isWrapperDraining(w.getWrapperId())
+                        && loadBalancerManager.isNodeAllowed(w, groupName)
+                        && w.getMaxMemory() >= requiredRam + overloadGuard.reserveFor(w));
+    }
+
+    private boolean isServerActive(String serverName) {
+        ServerInstance existing = runningServers.get(serverName);
+        return existing != null && !"OFFLINE".equalsIgnoreCase(existing.status) && !"FAILED".equalsIgnoreCase(existing.status);
+    }
+
+    /** Versucht zurueckgestellte Starts erneut, sobald ein Wrapper wieder Luft hat. */
+    private void processDeferredStarts() {
+        if (shuttingDown || overloadGuard.pendingCount() == 0) {
+            return;
+        }
+        for (OverloadGuard.PendingStart start : overloadGuard.due()) {
+            if (isServerActive(start.serverName())) {
+                overloadGuard.remove(start.serverName());
+                continue;
+            }
+            startServer(start.serverName(), start.groupName());
+            // Ist der Server jetzt unterwegs, ist der Auftrag erledigt; sonst bleibt er (mit Originalzeit) bis zum Timeout.
+            if (isServerActive(start.serverName())) {
+                overloadGuard.remove(start.serverName());
+            }
+        }
+    }
+
     public Map<String, Object> getRecoveryState() {
         Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("crashLoop", crashLoopGuard.state());
+        payload.put("overload", overloadGuard.state());
         payload.put("quarantineEnabled", configManager == null || configManager.isRecoveryQuarantineEnabled());
         payload.put("autoRestartQuarantined", configManager != null && configManager.isRecoveryAutoRestartQuarantined());
         payload.put("failureThreshold", getFailureQuarantineThreshold());

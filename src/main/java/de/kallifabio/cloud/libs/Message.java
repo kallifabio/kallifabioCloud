@@ -112,6 +112,7 @@ public class Message {
         public int maxMemory;
         public int availableMemory;
         public String version;
+        public String token;
         public WrapperRegister() {}
     }
 
@@ -335,6 +336,23 @@ public class Message {
     }
 
     // Backup & Recovery
+    /** Auftrag des Masters an einen Wrapper auf einem anderen Rechner (Welt-Backup/-Restore). */
+    public static class WrapperTask {
+        public String taskId;
+        public String type; // BACKUP_WORLDS | RESTORE_WORLDS
+        public String group;
+        public String server;
+        public String backupName;
+        public WrapperTask() {}
+    }
+
+    public static class WrapperTaskResult {
+        public String taskId;
+        public boolean success;
+        public String message;
+        public WrapperTaskResult() {}
+    }
+
     public static class BackupRequest {
         public String serverName;
         public String backupType; // FULL, INCREMENTAL

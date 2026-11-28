@@ -15,6 +15,14 @@ public final class EventTimelineService {
 
     private static final int MAX_EVENTS = 2_000;
     private final Deque<CloudEvent> events = new ConcurrentLinkedDeque<>();
+    private final java.util.List<java.util.function.Consumer<CloudEvent>> listeners =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    /** Registriert einen Listener fuer alle kuenftigen Events. Der Rueckgabewert entfernt ihn wieder. */
+    public Runnable addListener(java.util.function.Consumer<CloudEvent> listener) {
+        listeners.add(listener);
+        return () -> listeners.remove(listener);
+    }
 
     public CloudEvent publish(String type, String source, String severity, String message, Map<String, Object> details) {
         CloudEvent event = new CloudEvent(
@@ -30,6 +38,13 @@ public final class EventTimelineService {
             events.pollFirst();
         }
         CentralLogger.info("EVENT", event.type() + " | " + event.source() + " | " + event.message());
+        for (java.util.function.Consumer<CloudEvent> listener : listeners) {
+            try {
+                listener.accept(event);
+            } catch (Throwable t) {
+                CentralLogger.warn("EVENT", "Listener failed: " + t.getMessage());
+            }
+        }
         return event;
     }
 

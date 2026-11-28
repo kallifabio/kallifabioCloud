@@ -1,0 +1,7 @@
+{
+  "name": "HelloModule",
+  "version": "1.0",
+  "main": "com.example.hello.HelloModule",
+  "description": "Beispielmodul: Befehl, REST-Route, Event-Listener und Timer",
+  "capabilities": ["commands", "routes", "events", "scheduler"]
+}

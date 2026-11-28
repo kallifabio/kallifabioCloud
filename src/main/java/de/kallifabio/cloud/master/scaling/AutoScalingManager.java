@@ -106,6 +106,10 @@ public class AutoScalingManager {
     }
 
     private boolean shouldScaleUp(ScalingPolicy policy, int currentCount, double avgLoad, int queuedPlayers) {
+        // Crash-Loop: pausierte Gruppen nicht weiter hochskalieren
+        if (master.getCrashLoopGuard().isPaused(policy.getGroupName())) {
+            return false;
+        }
         // Don't scale if at max
         if (currentCount >= policy.getMaxServers()) {
             return false;
