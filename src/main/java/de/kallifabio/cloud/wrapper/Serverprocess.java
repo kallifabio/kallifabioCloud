@@ -47,6 +47,8 @@ public class Serverprocess {
     private final Wrapper wrapper;
     private final ConfigManager configManager;
     private final ServerSoftware software;
+    private volatile boolean velocity;
+    private volatile String containerName;
 
     private Process process;
     private BufferedWriter processInput;
@@ -115,6 +117,9 @@ public class Serverprocess {
         // Setup server directory
         File serverDir = setupServerDirectory();
 
+        // Entfernter Wrapper: erst den Stand vom Master holen, sonst wird das alte (oder ein leeres) Template kopiert.
+        TemplateSyncClient.syncIfRemote(configManager, groupName, configManager.isTemplateTestingMode());
+
         // Template roots must exist before any copy/bootstrap decision is made.
         ensureTemplateDirectories();
 
@@ -138,10 +143,13 @@ public class Serverprocess {
         ConsoleScreenManager.createServerScreen(serverName);
 
         // Start the server process
-        ProcessBuilder processBuilder = new ProcessBuilder(launchPlan.command);
+        ProcessBuilder processBuilder = new ProcessBuilder(usesDocker() ? dockerCommand(serverDir, launchPlan.command) : launchPlan.command);
 
         processBuilder.directory(serverDir);
         processBuilder.redirectErrorStream(true);
+        // Plugins erkennen daran ihren Cloud-Namen ("auto"); der Bukkit-Name waere immer nur "Paper".
+        processBuilder.environment().put("CLOUD_SERVER_NAME", serverName);
+        processBuilder.environment().put("CLOUD_GROUP_NAME", groupName);
 
         process = processBuilder.start();
         running = true;
@@ -167,6 +175,11 @@ public class Serverprocess {
     private File setupServerDirectory() throws IOException {
         File serverDir = new File("./servers/" + groupName + "/" + serverName);
         if (isDynamicGroup() && serverDir.exists()) {
+            try {
+                TemplateApplier.keepLog(serverDir.toPath(), java.nio.file.Path.of("logs", "servers"), serverName);
+            } catch (IOException e) {
+                CentralLogger.warn("Serverprocess", "Altes Log von " + serverName + " nicht gesichert: " + e.getMessage());
+            }
             clearDirectory(serverDir.toPath());
         }
         Files.createDirectories(serverDir.toPath());
@@ -179,14 +192,18 @@ public class Serverprocess {
             return;
         }
 
-        if (configManager.isTemplateAutoUpdateAfterRestart()) {
+        boolean bootstrap = shouldBootstrapFromTemplate(serverDir);
+        File staticTemplate = configManager.isTemplateTestingMode()
+                ? resolveGroupDirectory("./templates_test")
+                : resolveGroupDirectory("./templates");
+        if (!bootstrap && configManager.isTemplateAutoUpdateAfterRestart() && staticTemplate.isDirectory()) {
             ConsoleScreenManager.printToTerminal(ConsoleColors.PREFIX + ConsoleColors.getCurrentTime() +
-                    " Template-Refresh für statischen Server " + serverName + " gestartet");
-            copyTemplateFiles(serverDir);
+                    " Statischer Server " + serverName + ": JARs und neue Dateien aus dem Template, Daten bleiben");
+            TemplateApplier.updateStatic(staticTemplate.toPath(), serverDir.toPath());
             return;
         }
 
-        if (shouldBootstrapFromTemplate(serverDir)) {
+        if (bootstrap) {
             ConsoleScreenManager.printToTerminal(ConsoleColors.PREFIX + ConsoleColors.getCurrentTime() +
                     " Bootstrap aus Template für statischen Server " + serverName + " gestartet");
             copyTemplateFiles(serverDir);
@@ -227,8 +244,58 @@ public class Serverprocess {
         return true;
     }
 
+    /** Nur Backends: ein Proxy im Container koennte die Backends auf dem Host-Loopback nicht erreichen. */
+    private boolean usesDocker() {
+        return !isProxyGroup()
+                && "docker".equalsIgnoreCase(String.valueOf(configManager.getServergroup("ServerGroup." + groupName + ".Runtime")).trim());
+    }
+
+    private String dockerBinary() {
+        String configured = configManager.getMaster("CloudWrapper.Docker.Binary");
+        return configured == null || configured.isBlank() ? "docker" : configured.trim();
+    }
+
+    private List<String> dockerCommand(File serverDir, List<String> javaCommand) throws IOException {
+        String docker = dockerBinary();
+        String unavailable = DockerRuntime.unavailableReason(docker);
+        if (unavailable != null) {
+            throw new IOException("Docker nicht verfuegbar: " + unavailable);
+        }
+        String configured = String.valueOf(configManager.getServergroup("ServerGroup." + groupName + ".DockerImage")).trim();
+        String image = configured.isEmpty() || "null".equals(configured) ? DockerRuntime.DEFAULT_IMAGE : configured;
+        if (!DockerRuntime.ensureImage(docker, image)) {
+            throw new IOException("Docker-Image nicht ladbar: " + image);
+        }
+        String name = DockerRuntime.containerName(wrapper.getWrapperId(), serverName);
+        DockerRuntime.remove(docker, name);
+        containerName = name;
+        String publish = getBackendBindEnforcement() ? getBackendBindAddress() : "0.0.0.0";
+        ConsoleScreenManager.printToTerminal(ConsoleColors.PREFIX + ConsoleColors.getCurrentTime() +
+                " " + serverName + " laeuft im Docker-Container " + name + " (" + image + ")");
+        return DockerRuntime.command(docker, name, serverDir.toPath(), allocatedMemory, publish, port,
+                Map.of("CLOUD_SERVER_NAME", serverName, "CLOUD_GROUP_NAME", groupName),
+                DockerRuntime.currentUser(serverDir.toPath()), image, javaCommand);
+    }
+
+    /** Beendet den Prozess; bei Docker auch den Container, denn das Ende des CLI allein stoppt ihn nicht. */
+    private void terminate(boolean force) {
+        if (containerName != null) {
+            DockerRuntime.kill(dockerBinary(), containerName);
+        }
+        if (force) {
+            process.destroyForcibly();
+        } else {
+            process.destroy();
+        }
+    }
+
+    /** So erreicht ein Plugin den Master: aus einem Container ist "localhost" nicht der Rechner selbst. */
+    private String reachableMasterHost() {
+        String host = configManager.getMasterConnectHost();
+        return usesDocker() && isLoopbackHost(host) ? DockerRuntime.HOST_ALIAS : host;
+    }
+
     private void runStartupPreflight(File serverDir) throws IOException {
-        TemplateSyncClient.syncIfRemote(configManager, groupName, configManager.isTemplateTestingMode());
         ensureTemplateDirectories();
         resolveLaunchPlan(serverDir);
     }
@@ -348,7 +415,7 @@ public class Serverprocess {
 
     private void updateServerProperties(File serverDir, int port) throws IOException {
         File propertiesFile = new File(serverDir, "server.properties");
-        boolean enforceBind = getBackendBindEnforcement();
+        boolean enforceBind = getBackendBindEnforcement() && !usesDocker();
         String backendBindAddress = getBackendBindAddress();
 
         if (!propertiesFile.exists()) {
@@ -375,7 +442,9 @@ public class Serverprocess {
                     newLines.add("max-players=" + maxPlayers);
                     maxPlayersSet = true;
                 } else if (line.startsWith("server-ip=")) {
-                    if (!isProxyGroup() && enforceBind) {
+                    if (usesDocker()) {
+                        newLines.add("server-ip="); // im Container auf allen Adressen, veroeffentlicht wird nur die Bind-Adresse
+                    } else if (!isProxyGroup() && enforceBind) {
                         newLines.add("server-ip=" + backendBindAddress);
                     } else {
                         newLines.add(line);
@@ -432,8 +501,15 @@ public class Serverprocess {
         try {
             configurePluginApiKeys(serverDir);
             if (isProxyGroup()) {
-                configureProxyConfig(serverDir);
-                configureProxyForwardingSecret(serverDir);
+                velocity = VelocityConfig.isVelocity(serverDir.toPath(), configManager.getSoftwareForGroup(groupName));
+                if (velocity) {
+                    VelocityConfig.write(serverDir.toPath(), getProxyBindHost(), port, getProxyOnlineModeDefaultTrue(), maxPlayers);
+                    ConsoleScreenManager.printToTerminal(ConsoleColors.PREFIX + ConsoleColors.getCurrentTime() +
+                            " velocity.toml aktualisiert (Port, Online-Mode, legacy Forwarding) für " + serverName);
+                } else {
+                    configureProxyConfig(serverDir);
+                    configureProxyForwardingSecret(serverDir);
+                }
             } else {
                 if (software.isSpigotLike()) {
                     configureSpigotConfig(serverDir);
@@ -449,6 +525,7 @@ public class Serverprocess {
         }
     }
 
+    private static final String DEFAULT_API_URL = "http://127.0.0.1:8081";
     private static final Set<String> API_KEY_PLACEHOLDERS = Set.of("", "change_me", "dashboard", "admin");
 
     /**
@@ -458,16 +535,24 @@ public class Serverprocess {
     private void configurePluginApiKeys(File serverDir) {
         String dashboardKey = trimToNull(configManager.getMaster("CloudMaster.API.DashboardKey"));
         String adminKey = trimToNull(configManager.getMaster("CloudMaster.API.AdminKey"));
-        // Lobby/Bungee schreiben in die Cloud (Events, Settings, Party, Selektoren) und brauchen ADMIN.
-        // Der Enforcer liest nur (GET profile/check) - dort reicht der Viewer-Key (Dashboard).
-        // {Plugin, Config-Pfad, benoetigt Schreibrechte}
+        // Jedes Plugin bekommt nur den Key mit den Rechten, die es braucht - nie den Admin-Key: die Config liegt auf
+        // dem Gameserver, und jedes andere Plugin dort koennte sie lesen.
+        // {Plugin, Config-Pfad, Profil}
+        String proxyKey = trimToNull(configManager.getMaster("CloudMaster.API.ProxyPluginKey"));
+        String lobbyKey = trimToNull(configManager.getMaster("CloudMaster.API.LobbyPluginKey"));
         String[][] plugins = {
-                {"KalliCloud-BungeeSystem", "cloud.api-key", "write"},
-                {"Cloud-Lobbysystem", "cloud.api-key", "write"},
+                {"KalliCloud-BungeeSystem", "cloud.api-key", "proxy"},
+                {"kallicloud-velocity", "cloud.api-key", "proxy"},
+                {"Cloud-Lobbysystem", "cloud.api-key", "lobby"},
                 {"KalliCloudPermissionEnforcer", "cloud.apiKey", "read"}};
+        List<String> fallbackUrls = masterApiUrls();
         for (String[] plugin : plugins) {
-            boolean write = "write".equals(plugin[2]);
-            String key = write ? adminKey : dashboardKey;
+            boolean write = !"read".equals(plugin[2]);
+            String key = switch (plugin[2]) {
+                case "proxy" -> proxyKey;
+                case "lobby" -> lobbyKey;
+                default -> dashboardKey;
+            };
             if (key == null) {
                 continue;
             }
@@ -481,19 +566,60 @@ public class Serverprocess {
                 String current = cfg.getString(plugin[1], "");
                 String normalized = current == null ? "" : current.trim();
                 boolean placeholder = API_KEY_PLACEHOLDERS.contains(normalized.toLowerCase(Locale.ROOT));
-                // Migration: Schreib-Plugins hatten bisher den Viewer-Key und bekamen 403 auf POSTs.
-                boolean viewerKeyButNeedsWrite = write && dashboardKey != null && normalized.equals(dashboardKey);
-                if (!placeholder && !viewerKeyButNeedsWrite) {
+                // Migration: frueher wurde der Admin-Key (bzw. davor der Viewer-Key) eingetragen - beides ersetzen.
+                boolean outdated = (adminKey != null && normalized.equals(adminKey))
+                        || (write && dashboardKey != null && normalized.equals(dashboardKey));
+                // Multi-Master: die Plugins muessen nach einem Wechsel den neuen Master finden.
+                String fallbackPath = "cloud.apiKey".equals(plugin[1]) ? "cloud.fallbackUrls" : "cloud.api-fallback-urls";
+                boolean addFallbacks = !fallbackUrls.isEmpty() && cfg.getStringList(fallbackPath).isEmpty();
+                if (addFallbacks) {
+                    cfg.set(fallbackPath, fallbackUrls);
+                }
+                // Entfernter Wrapper oder anderer API-Port: die Vorgabe 127.0.0.1:8081 wuerde nirgends ankommen.
+                String urlPath = "cloud.apiKey".equals(plugin[1]) ? "cloud.baseUrl" : "cloud.api-base-url";
+                String masterUrl = (configManager.isApiTlsEnabled() ? "https://" : "http://")
+                        + reachableMasterHost() + ":" + configManager.getApiPort();
+                boolean fixUrl = DEFAULT_API_URL.equals(cfg.getString(urlPath, "")) && !DEFAULT_API_URL.equals(masterUrl);
+                if (fixUrl) {
+                    cfg.set(urlPath, masterUrl);
+                }
+                boolean replaceKey = placeholder || outdated;
+                if (!replaceKey && !addFallbacks && !fixUrl) {
                     continue;
                 }
-                cfg.set(plugin[1], key);
+                if (replaceKey) {
+                    cfg.set(plugin[1], key);
+                }
                 cfg.save(cfgFile);
+                if (!replaceKey) {
+                    continue;
+                }
                 CentralLogger.info("NetworkConfig", "API-Key in " + plugin[0] + "/config.yml gesetzt für " + serverName
-                        + (write ? " (Schreibzugriff)" : " (nur lesen)"));
+                        + (write ? " (Plugin-Rolle " + plugin[2] + ")" : " (nur lesen)"));
             } catch (Exception e) {
                 CentralLogger.warn("NetworkConfig", "API-Key für " + plugin[0] + " nicht gesetzt: " + e.getMessage());
             }
         }
+    }
+
+    /** API-Adressen aller Master, wenn weitere eingetragen sind (CloudMaster.Network.FailoverHosts). */
+    private List<String> masterApiUrls() {
+        List<String> failover = configManager.getMasterFailoverHosts();
+        if (failover.isEmpty()) {
+            return List.of();
+        }
+        String scheme = configManager.isApiTlsEnabled() ? "https://" : "http://";
+        List<String> urls = new java.util.ArrayList<>();
+        urls.add(scheme + reachableMasterHost() + ":" + configManager.getApiPort());
+        for (String entry : failover) {
+            MasterEndpoints.Endpoint endpoint = MasterEndpoints.parse(entry,
+                    new MasterEndpoints.Endpoint("", 0, 0, configManager.getApiPort()));
+            if (endpoint != null) {
+                urls.add(scheme + (usesDocker() && isLoopbackHost(endpoint.host()) ? DockerRuntime.HOST_ALIAS : endpoint.host())
+                        + ":" + endpoint.apiPort());
+            }
+        }
+        return urls;
     }
 
     private static String trimToNull(String value) {
@@ -516,6 +642,12 @@ public class Serverprocess {
                 if (descriptor == null) {
                     descriptor = zip.getEntry("bungee.yml");
                 }
+                // Velocity: velocity-plugin.json (JSON ist gueltiges YAML), der Ordner heisst wie die "id".
+                String nameKey = "name";
+                if (descriptor == null) {
+                    descriptor = zip.getEntry("velocity-plugin.json");
+                    nameKey = "id";
+                }
                 java.util.zip.ZipEntry entry = zip.getEntry("config.yml");
                 if (descriptor == null || entry == null) {
                     continue;
@@ -524,7 +656,7 @@ public class Serverprocess {
                 try (Reader r = new InputStreamReader(zip.getInputStream(descriptor), java.nio.charset.StandardCharsets.UTF_8)) {
                     meta = YamlConfiguration.loadConfiguration(r);
                 }
-                if (!pluginName.equals(meta.getString("name"))) {
+                if (!pluginName.equals(meta.getString(nameKey))) {
                     continue;
                 }
                 Files.createDirectories(target.getParentFile().toPath());
@@ -940,7 +1072,12 @@ public class Serverprocess {
         List<String> command = baseJavaCommand();
         command.add("-jar");
         command.add(jarFile);
-        command.addAll(resolveStartArgs("--nogui"));
+        List<String> startArgs = resolveStartArgs("--nogui");
+        if (velocity) {
+            // Velocity bricht bei unbekannten Optionen sofort ab.
+            startArgs = startArgs.stream().filter(arg -> !arg.equalsIgnoreCase("--nogui") && !arg.equalsIgnoreCase("nogui")).toList();
+        }
+        command.addAll(startArgs);
         return new LaunchPlan(command, new File(serverDir, jarFile), null);
     }
 
@@ -1422,6 +1559,15 @@ public class Serverprocess {
 
     private void updateMemoryMetrics() {
         try {
+            if (containerName != null) {
+                DockerRuntime.Stats stats = DockerRuntime.stats(dockerBinary(), containerName);
+                if (stats != null) {
+                    memoryUsage = stats.memoryMb();
+                    cpuUsage = stats.cpuPercent();
+                }
+                updateNetworkMetrics();
+                return;
+            }
             OSProcess current = systemInfo.getOperatingSystem().getProcess((int) processId);
             if (current != null) {
                 memoryUsage = current.getResidentSetSize() / 1024 / 1024;
@@ -1645,9 +1791,12 @@ public class Serverprocess {
         ConsoleScreenManager.printToTerminal(ConsoleColors.PREFIX + ConsoleColors.getCurrentTime() +
                 " Stoppe Server: " + serverName);
 
+        // Ohne Spieler gibt es niemanden zu warnen - sofort stoppen statt 30 s herunterzuzaehlen.
+        skipCountdown = skipCountdown || getPlayerCount() <= 0;
+
         if (!graceful) {
             running = false;
-            process.destroyForcibly();
+            terminate(true);
             cleanup();
             wrapper.sendServerStatus(serverName, "KILLED");
             ConsoleScreenManager.printToTerminal(ConsoleColors.YELLOW + ConsoleColors.PREFIX +
@@ -1667,7 +1816,7 @@ public class Serverprocess {
             sleepQuietly(5000);
         }
         // sendCommand prueft "running" - das ist hier noch true, der Prozess laeuft ja noch.
-        sendCommand(proxy ? (software.toString().toLowerCase(Locale.ROOT).contains("velocity") ? "shutdown" : "end") : "stop");
+        sendCommand(proxy ? (velocity ? "shutdown" : "end") : "stop");
 
         boolean killed = false;
         int timeout = getStopTimeoutSeconds();
@@ -1677,13 +1826,13 @@ public class Serverprocess {
                         ConsoleColors.getCurrentTime() + " Server " + serverName +
                         " reagiert nach " + timeout + "s nicht auf den Stop-Befehl, beende Prozess...");
                 killed = true;
-                process.destroy();
+                terminate(false);
                 if (!process.waitFor(5, TimeUnit.SECONDS)) {
-                    process.destroyForcibly();
+                    terminate(true);
                 }
             }
         } catch (InterruptedException e) {
-            process.destroyForcibly();
+            terminate(true);
             killed = true;
             Thread.currentThread().interrupt();
         }

@@ -135,16 +135,7 @@ public class PlayerQueueManager {
         ConsoleScreenManager.printToTerminal(ConsoleColors.PREFIX + ConsoleColors.getCurrentTime() +
                 " Queue dispatch: " + player.playerName + " -> " + targetServer);
 
-        Message.PlayerJoinResponse response = new Message.PlayerJoinResponse();
-        response.playerUuid = player.playerUuid;
-        response.targetServer = targetServer;
-        response.success = true;
-        response.message = "Server available - connecting";
-
-        master.getServer().sendToAllTCP(response);
-        if (master.getPlayerSessionManager() != null) {
-            master.getPlayerSessionManager().assignServer(player.playerUuid, targetServer);
-        }
+        master.requestTransfer(player.playerUuid, targetServer, "Queue");
     }
 
     private void notifyPlayerQueueUpdate(QueuedPlayer player) {
@@ -157,7 +148,7 @@ public class PlayerQueueManager {
         update.totalInQueue = totalInQueue;
         update.estimatedWait = calculateEstimatedWait(player.groupName, position);
 
-        master.getServer().sendToAllTCP(update);
+        master.sendToWrappers(update);
     }
 
     private void notifyWaitingPlayers(String groupName) {
@@ -171,7 +162,7 @@ public class PlayerQueueManager {
             update.totalInQueue = queueList.size();
             update.estimatedWait = calculateEstimatedWait(groupName, i + 1);
 
-            master.getServer().sendToAllTCP(update);
+            master.sendToWrappers(update);
         }
     }
 
@@ -336,6 +327,18 @@ public class PlayerQueueManager {
         }
     }
 
+    /** Wartende Spieler, die ein Proxy als online meldet, gelten nicht als AFK. */
+    public void keepAliveOnline(java.util.Collection<String> onlinePlayers) {
+        long now = System.currentTimeMillis();
+        for (var queue : groupQueues.values()) {
+            for (QueuedPlayer queued : queue) {
+                if (onlinePlayers.stream().anyMatch(uuid -> uuid.equalsIgnoreCase(queued.playerUuid))) {
+                    queueActivity.put(queueKey(queued.groupName, queued.playerUuid), now);
+                }
+            }
+        }
+    }
+
     public void markQueueActivity(String playerUuid, String groupName) {
         if (playerUuid == null || playerUuid.isBlank() || groupName == null || groupName.isBlank()) {
             return;
@@ -369,7 +372,7 @@ public class PlayerQueueManager {
                 note.type = timedOut ? "QUEUE_TIMEOUT" : "QUEUE_AFK";
                 note.message = timedOut ? "Removed from queue after 10 minutes" : "Removed from queue due to AFK";
                 note.timestamp = now;
-                master.getServer().sendToAllTCP(note);
+                master.sendToWrappers(note);
             }
         }
     }

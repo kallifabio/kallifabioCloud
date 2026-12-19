@@ -65,6 +65,10 @@ public final class CloudflareDnsModule extends CloudModule {
         });
         context().registerRoute("status", request -> status());
         context().registerRoute("sync", request -> {
+            // Lesende API-Keys duerfen GET; DNS aendert nur POST.
+            if (!"POST".equals(request.method())) {
+                throw new IllegalArgumentException("sync requires POST");
+            }
             sync();
             return status();
         });

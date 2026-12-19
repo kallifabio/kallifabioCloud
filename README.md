@@ -171,6 +171,32 @@ networkdoctor --fix
 
 ---
 
+## Absicherung & Bridge
+
+### Was beim Update zu beachten ist
+- **Master-Kanal:** Nur registrierte Wrapper (mit Wrapper-Token) duerfen Nachrichten senden. Master, Wrapper und Proxy-Plugin muessen denselben Stand haben.
+- **Plugin-Keys:** BungeeSystem und Lobbysystem bekommen eigene Keys (`CloudMaster.API.ProxyPluginKey` / `LobbyPluginKey`) mit genau den benoetigten Rechten. Steht in einer Plugin-Config noch der Admin-Key, wird er beim naechsten Start ersetzt. **Danach den Admin-Key einmal rotieren** - er lag vorher auf den Gameservern.
+- **API:** `config/get` liefert Keys, Tokens und Passwoerter nur maskiert; sicherheitsrelevante Werte setzt nur der OWNER; der Datei-Browser braucht ADMIN.
+- **Statische Server** behalten ihre Dateien: aus dem Template kommen nur JARs und neue Dateien.
+- **Abgestuerzte Server** starten mit gleichem Namen und Port neu. Bricht die Verbindung zu einem Wrapper ab, wartet der Master `CloudMaster.Recovery.WrapperReconnectGraceSeconds` (45), bevor er ersetzt.
+
+### Bridge (BungeeSystem)
+Neue Cloud-Server werden ohne Proxy-Neustart am Proxy angemeldet. Party-Switch (nur durch den Leader), Queue und Server-Ausfall verschieben Spieler wirklich: der Master legt einen Auftrag an (`POST /api/v1/players/transfer`), der Proxy holt ihn ab (`/api/v1/proxy/transfers/claim`). Neu verbindende Spieler landen auf der leersten Lobby (`bridge.balance-lobbies`).
+
+### Velocity
+Liegt ein Velocity-Jar im Proxy-Template (erkannt am Inhalt, Dateiname egal), schreibt die Cloud `velocity.toml` (Port, Online-Mode, `legacy`-Forwarding) statt der BungeeCord-`config.yml`. In `plugins/` des Templates gehoert `KalliCloud-VelocitySystem.jar` (Bridge, Lobby-Wahl, Kick-Fallback, Syncproxy, Freunde, Party, Clans, `/msg` und Strafen-Befehle wie im BungeeSystem).
+
+### Mutes und Platzhalter
+Der Spigot-Permission-Enforcer setzt Cloud-Mutes auf dem Backend durch (`cloud.enforceMutes`) - noetig, weil Proxys signierten Chat nicht abbrechen koennen. Mit PlaceholderAPI gibt es `%kallirank_group%`, `_prefix`, `_suffix`, `_weight` (Rang) zusaetzlich zu den `%kallicloud_*%`-Platzhaltern des Lobbysystems.
+
+### Dashboard "Betrieb"
+`/dashboard/control`: pausierte Gruppen freigeben, wartende Starts, Netzwerk-Wartung, Backups, Module, API-Keys (OWNER) und Audit-Log.
+
+### Raenge
+Der Spigot-Permission-Enforcer zeigt Prefix/Suffix der Gruppe in Chat, Tablist und ueber dem Kopf; die Tablist ist nach `weight` sortiert (`cloud.nametags`).
+
+---
+
 ## Betrieb & Ausfallsicherheit
 
 ### Crash-Loop-Schutz
@@ -248,6 +274,53 @@ CloudWrapper:
 - **Scheduling:** `CloudMaster.Scheduling.Strategy`: `LEAST_LOAD` (Standard), `SPREAD` (Server einer Gruppe auf moeglichst viele Nodes) oder `PACK` (vollsten passenden Node zuerst). Pro Gruppe kann `ServerGroup.<Name>.Nodes: [wrapper-1, wrapper-2]` die erlaubten Wrapper einschraenken (leer = alle).
 - Weltdaten bleiben auf dem Node des Servers. Welt-Backups und -Restores laufen ueber den jeweiligen Wrapper (siehe Backups).
 
+### Persistente Server
+Gruppen mit `Dynamic: false` (ausser Proxys) oder `ServerGroup.<Name>.Persistent: true` behalten Name, Wrapper und Port. Ist der Wrapper weg oder voll, **wartet** der Server, statt woanders mit leerer Welt neu zu beginnen. `persistent` zeigt die Zuordnungen, `persistent release <server>` loest eine (die Dateien bleiben auf dem alten Wrapper). Jeder Wrapper hat dafuer eine feste ID (`data/wrapper-id` oder `CloudWrapper.Id`) - diese Datei beim Kopieren eines Wrappers nicht mitnehmen.
+
+### Server-Software automatisch laden
+```yaml
+ServerGroup:
+  Lobby:
+    Software: paper
+    Version: latest      # oder "1.21" (neueste 1.21.x) oder genau "1.21.4"
+  Proxy:
+    Software: proxy
+    Download: velocity   # paper, folia, velocity, waterfall, purpur, vanilla, fabric, bungeecord
+    Version: "3"
+```
+Enthaelt das Template beim ersten Start kein Jar, wird es von der offiziellen Quelle geladen (Pruefsumme, wo die Quelle eine liefert - BungeeCord und Fabric tun das nicht). "latest" waehlt die neueste stabile Version, die mit dem Java des Masters laeuft. Ein vorhandenes Jar ersetzt nur `software update <gruppe>` (das alte liegt dann in `templates_versions/software/`). Ohne `Version` passiert nichts; abschalten mit `CloudMaster.Software.AutoDownload: false`.
+
+### Docker
+`ServerGroup.<Name>.Runtime: docker` startet Backend-Server in Containern (`DockerImage`, Vorgabe `eclipse-temurin:21-jre`). Der Port wird nur auf der Bind-Adresse veroeffentlicht, die Plugins erreichen den Master ueber `host.docker.internal`. Proxys bleiben normale Prozesse. Unter Windows/Docker Desktop ist der Dateizugriff ueber die Ordnerfreigabe langsam (die erste Welterzeugung dauert Minuten); das Start-Limit ist fuer Container deshalb 10 Minuten (`StartTimeoutSeconds` je Gruppe). Produktiv ist Docker vor allem unter Linux sinnvoll.
+
+### Mehrere Proxys
+`/msg`, `/reply`, Party-, Clan- und Team-Chat, Einladungen, `/find` und `/glist` funktionieren ueber alle Proxys (BungeeCord und Velocity gemischt). Ignorier-Listen, `/togglemsg` und offene Freundschaftsanfragen liegen noch auf dem jeweiligen Proxy.
+
+### Multi-Master (Ausfallsicherheit fuer den Master)
+Aktiv/Standby: Alle Master teilen sich eine **MySQL**-Datenbank, genau einer fuehrt. Faellt er aus, uebernimmt ein Standby nach Ablauf der Sperre (ca. 10-15 s). Laufende Server werden dabei weder gestoppt noch doppelt gestartet.
+
+1. Auf allen Mastern: dieselbe `CloudMaster.Database` (mysql) und derselbe `CloudMaster.Network.WrapperToken`.
+2. `config/Cluster.yml`:
+   ```yaml
+   Cluster:
+     Enabled: true
+     Mode: ACTIVE_PASSIVE
+     NodeId: master-a          # pro Master verschieden (leer = wird erzeugt)
+     ApiUrl: http://10.0.0.1:8081   # so erreichen die anderen diesen Master
+     LeaseTtlSeconds: 15
+     SyncSeconds: 20
+     TakeoverSettleSeconds: 30
+   ```
+3. Wrapper: in deren `CloudSystem_Config.yml` die weiteren Master eintragen, Format `host[:tcpPort[:udpPort[:apiPort]]]`:
+   ```yaml
+   CloudMaster:
+     Network:
+       FailoverHosts: ["10.0.0.2"]
+   ```
+   Die Plugin-Configs bekommen die API-Adressen aller Master automatisch (`cloud.api-fallback-urls` bzw. `cloud.fallbackUrls`).
+
+Ein Standby spiegelt Config, Gruppen, Selektoren, API-Keys und Templates des fuehrenden Masters (rechnerbezogene Werte wie Hostname und Ports bleiben) und beantwortet nur Health, Metriken und Cluster-Status; alles andere mit `503`. **Aenderungen daher immer am fuehrenden Master machen.** Nicht gespiegelt werden Backups, Module und `Cluster.yml`. Der Abgleich enthaelt Schluessel: ueber unsichere Netze nur mit TLS betreiben. Ein bestehendes `Cluster.yml` mit `Mode: MULTI_MASTER` (alte Vorlage) aktiviert nichts.
+
 ### Module
 Erweiterungen ohne Core-Aenderung: JAR nach `modules/`, darin eine `module.json` (`name`, `version`, `main`, optional `depends`) und eine Klasse, die `de.kallifabio.cloud.module.CloudModule` erweitert. Ueber `context()` registriert ein Modul Befehle, REST-Routen (`/api/v1/modules/<name>/<pfad>`), Event-Listener und Timer; alles wird beim Deaktivieren automatisch entfernt. Verwaltung: `modules list|reload|trust <n>|enable <n>|disable <n>`, `GET /api/v1/modules`.
 
@@ -272,6 +345,36 @@ CloudMaster.Cloudflare:
   SyncSeconds: 30
 ```
 Konsole: `cloudflare status|sync`. Verwaltet A-, AAAA- und (optional) SRV-Records; die API-Aufrufe sind gegen einen Stub-Server getestet, noch nicht gegen ein echtes Cloudflare-Konto.
+
+### Template-Speicher (S3 oder SFTP)
+Das eingebaute Modul `TemplateStorage` gleicht `templates/` mit einem S3-kompatiblen Speicher (AWS S3, Cloudflare R2, Garage, ...) oder einem SFTP-Server ab. Ohne `Type` ist es aus (`CloudMaster.Modules.Enabled` muss an sein).
+```yml
+CloudMaster.TemplateStorage:
+  Type: none              # none | s3 | sftp
+  AutoPullMinutes: 0      # 0 = aus
+  S3:
+    Endpoint: ""          # leer = AWS; sonst z.B. https://s3.example.com
+    Region: us-east-1
+    Bucket: ""
+    Prefix: templates
+    AccessKey: ""
+    SecretKey: ""
+    PathStyle: true       # false = https://<bucket>.<host>
+  Sftp:
+    Host: ""
+    Port: 22
+    Username: ""
+    Password: ""          # mit PrivateKey: nur die Passphrase des Schluessels
+    PrivateKey: ""        # Pfad zur Schluesseldatei
+    Path: templates
+    HostKeyFingerprint: ""  # SHA256:..., Ausgabe von: ssh-keyscan <host> | ssh-keygen -lf -
+```
+- Konsole: `templatestorage status|list|push <template|all>|pull <template|all>`. API: `GET /api/v1/modules/templatestorage/status|list`, `POST .../push|pull` mit `{"template":"Lobby"}` oder `"all"` (`modules.manage`).
+- Push laedt je Template ein ZIP und ein Manifest mit SHA-256 hoch; Pull prueft die Pruefsumme und tauscht das Template erst danach komplett aus. Der alte Stand liegt in `templates_versions/<template>/` (zurueck mit `templaterollback`, Versionen werden nicht automatisch geloescht).
+- Pull laedt nur, wenn sich der Speicher seit dem letzten Abgleich geaendert hat; lokale Aenderungen bleiben bis dahin erhalten. **Beim ersten Abgleich gewinnt beim Pull der Speicher.** Push ueberschreibt den Speicherstand ohne Rueckfrage.
+- Ohne passenden `HostKeyFingerprint` wird keine SFTP-Verbindung aufgebaut (bewusst abschalten: `Sftp.InsecureAcceptAnyHostKey: true`). Passt der Fingerabdruck nicht, nennt die Fehlermeldung den angebotenen Schluessel.
+- **Wer den Speicher beschreiben kann, bestimmt, welche Plugins auf deinen Servern laufen.** Zugangsdaten eng begrenzen und ausserhalb des eigenen Netzes nur `https` verwenden. Den Abschnitt darf ueber die API nur der OWNER-Key aendern.
+- `AutoPullMinutes` laeuft nur auf dem fuehrenden Master. `templates_test/` wird nicht abgeglichen. S3-Uploads sind auf 5 GB je Template begrenzt (kein Multipart).
 
 ---
 

@@ -3,6 +3,7 @@ package de.kallifabio.cloud.pluginapi.service;
 import com.google.gson.JsonObject;
 import de.kallifabio.cloud.pluginapi.CloudApiClient;
 import de.kallifabio.cloud.pluginapi.model.CloudPermissionProfileInfo;
+import de.kallifabio.cloud.pluginapi.util.JsonValueReader;
 import de.kallifabio.cloud.pluginapi.model.CloudOperationResult;
 import de.kallifabio.cloud.pluginapi.request.PermissionAssignRequest;
 import de.kallifabio.cloud.pluginapi.request.PermissionGroupUpsertRequest;
@@ -84,7 +85,8 @@ public final class PermissionService {
                 raw.has("primaryGroup") ? raw.get("primaryGroup").getAsString() : "default",
                 raw.has("prefix") ? raw.get("prefix").getAsString() : "",
                 raw.has("suffix") ? raw.get("suffix").getAsString() : "",
-                permissions
+                permissions,
+                JsonValueReader.getInt(raw, "weight", 0)
         );
     }
 

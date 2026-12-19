@@ -378,6 +378,9 @@ public final class ModuleManager {
     ScheduledFuture<?> schedule(LoadedModule module, Runnable task, long initialDelay, long period, TimeUnit unit) {
         requireCapability(module, "scheduler");
         ScheduledFuture<?> future = scheduler.scheduleWithFixedDelay(() -> {
+            if (master != null && !master.isPrimaryMaster()) {
+                return; // Standby: Module duerfen nichts nach aussen aendern (z.B. DNS)
+            }
             try {
                 task.run();
             } catch (Throwable t) {

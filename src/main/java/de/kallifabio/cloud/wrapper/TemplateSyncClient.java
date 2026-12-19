@@ -100,11 +100,15 @@ public final class TemplateSyncClient {
     }
 
     static String baseUrl(ConfigManager cfg) {
+        MasterEndpoints.Endpoint active = MasterEndpoints.active();
+        String scheme = cfg.isApiTlsEnabled() ? "https://" : "http://";
+        boolean failedOver = active != null && !active.host().equals(cfg.getMasterConnectHost());
         String override = cfg.getTemplateSyncBaseUrl();
-        if (!override.isEmpty()) {
+        if (!override.isEmpty() && !failedOver) {
             return override.replaceAll("/+$", "");
         }
-        return (cfg.isApiTlsEnabled() ? "https://" : "http://") + cfg.getMasterConnectHost() + ":" + cfg.getApiPort();
+        return active != null ? scheme + active.host() + ":" + active.apiPort()
+                : scheme + cfg.getMasterConnectHost() + ":" + cfg.getApiPort();
     }
 
     /** Entpackt in ein Nachbarverzeichnis und tauscht dann aus, damit ein Abbruch das alte Template nicht zerstoert. */

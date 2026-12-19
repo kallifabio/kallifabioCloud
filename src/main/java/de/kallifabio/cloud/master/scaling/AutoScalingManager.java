@@ -251,9 +251,8 @@ public class AutoScalingManager {
         ConsoleScreenManager.printToTerminal(ConsoleColors.PREFIX + ConsoleColors.getCurrentTime() +
                 " Ersetze ausgefallenen Server: " + failedServer.serverName);
 
-        // Start replacement server
-        String newServerName = failedServer.groupName + "-replacement-" + System.currentTimeMillis();
-        master.startServer(newServerName, failedServer.groupName);
+        // Gleicher Name = gleicher Port, bei statischen Servern dieselbe Welt, und die Quarantaene pro Server greift.
+        master.startServerDelayed(failedServer.serverName, failedServer.groupName, 3);
 
         recordScalingDecision(failedServer.groupName, "REPLACE",
                 getGroupServers(failedServer.groupName).size() + 1,
@@ -284,7 +283,7 @@ public class AutoScalingManager {
         msg.reason = reason;
         msg.timestamp = System.currentTimeMillis();
 
-        master.getServer().sendToAllTCP(msg);
+        master.sendToWrappers(msg);
     }
 
     public Map<String, ScalingPolicy> getScalingPolicies() {

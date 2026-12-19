@@ -46,6 +46,7 @@ public class Wrapper {
     // Connection State
     private volatile boolean connected = false;
     private volatile boolean reconnecting = false;
+    private volatile MasterEndpoints masterEndpoints;
     private volatile boolean shuttingDown = false; // NEU: Shutdown-Flag
     private int reconnectAttempts = 0;
     private static final int MAX_RECONNECT_ATTEMPTS = 10;
@@ -103,95 +104,7 @@ public class Wrapper {
     }
 
     private void registerKryoClasses(Kryo kryo) {
-        kryo.setReferences(false);
-        kryo.setRegistrationRequired(false);
-
-        // Basis-Klassen
-        kryo.register(HashMap.class);
-        kryo.register(ArrayList.class);
-        kryo.register(String[].class);
-
-        // Server Status & Listen
-        kryo.register(Message.ServerStatusMessage.class);
-        kryo.register(Message.ServerListRequest.class);
-        kryo.register(Message.ServerListResponse.class);
-        kryo.register(Message.ServerInfo.class);
-
-        // Server Commands & Heartbeat
-        kryo.register(Message.ServerCommand.class);
-        kryo.register(Message.PluginHeartbeat.class);
-
-        // Wrapper Management
-        kryo.register(Message.WrapperRegister.class);
-        kryo.register(Message.WrapperRegisterAck.class);
-        kryo.register(Message.WrapperHeartbeat.class);
-        kryo.register(Message.WrapperCommand.class);
-        kryo.register(Message.Ping.class);
-        kryo.register(Message.Pong.class);
-
-        // Server Metrics
-        kryo.register(Message.ServerMetrics.class);
-        kryo.register(Message.ServerLoadUpdate.class);
-
-        // Player Management
-        kryo.register(Message.PlayerJoinRequest.class);
-        kryo.register(Message.PlayerJoinResponse.class);
-        kryo.register(Message.PlayerConnectRequest.class);
-        kryo.register(Message.PlayerConnectResponse.class);
-        kryo.register(Message.PlayerTransfer.class);
-
-        // Queue Management
-        kryo.register(Message.QueueUpdate.class);
-        kryo.register(Message.QueueKeepAlive.class);
-        kryo.register(Message.ServerLog.class);
-        kryo.register(Message.PermissionSync.class);
-        kryo.register(Message.PlayerNotification.class);
-
-        // Cluster Management
-        kryo.register(Message.ClusterSync.class);
-        kryo.register(Message.ClusterHeartbeat.class);
-        kryo.register(Message.MasterElection.class);
-
-        // Auto-Scaling
-        kryo.register(Message.ScalingDecision.class);
-        kryo.register(Message.ResourceRequest.class);
-
-        // Monitoring
-        kryo.register(Message.HealthCheck.class);
-        kryo.register(Message.Alert.class);
-
-        // Template Sync
-        kryo.register(Message.TemplateSyncRequest.class);
-        kryo.register(Message.TemplateSyncResponse.class);
-
-        // Configuration
-        kryo.register(Message.ConfigUpdate.class);
-
-        // Backup & Recovery
-        kryo.register(Message.BackupRequest.class);
-        kryo.register(Message.RestoreRequest.class);
-
-        // Performance
-        kryo.register(Message.PerformanceProfile.class);
-
-        // Cross-Master
-        kryo.register(Message.CrossMasterRequest.class);
-        kryo.register(Message.CrossMasterResponse.class);
-
-        // Database
-        kryo.register(Message.DatabaseSync.class);
-
-        // API
-        kryo.register(Message.APIRequest.class);
-        kryo.register(Message.APIResponse.class);
-
-        // Arrays fuer byte[]
-        kryo.register(Message.WrapperTask.class);
-        kryo.register(Message.WrapperTaskResult.class);
-        kryo.register(byte[].class);
-
-        ConsoleScreenManager.printToTerminal(ConsoleColors.PREFIX + ConsoleColors.getCurrentTime() +
-                " Kryo-Klassen registriert");
+        de.kallifabio.cloud.libs.KryoRegistry.register(kryo);
     }
 
     private void setupNetworkListener() {
@@ -238,6 +151,15 @@ public class Wrapper {
             udpPort = cfg.getMasterUdpPort();
         }
 
+        if (masterEndpoints == null) {
+            masterEndpoints = new MasterEndpoints(new MasterEndpoints.Endpoint(masterHost, tcpPort, udpPort, cfg.getApiPort()),
+                    cfg.getMasterFailoverHosts());
+        }
+        MasterEndpoints.Endpoint endpoint = masterEndpoints.current();
+        masterHost = endpoint.host();
+        tcpPort = endpoint.tcpPort();
+        udpPort = endpoint.udpPort();
+
         try {
             ConsoleScreenManager.printToTerminal(ConsoleColors.PREFIX + ConsoleColors.getCurrentTime() +
                     " Verbinde zu Master: " + masterHost + ":" + tcpPort);
@@ -250,6 +172,7 @@ public class Wrapper {
             e.printStackTrace(); // Zeige vollstaendigen Stacktrace fuer Debugging
 
             // Schedule reconnect
+            masterEndpoints.next();
             scheduleReconnect();
         }
     }
@@ -316,8 +239,6 @@ public class Wrapper {
             handlePing((Message.Ping) object);
         } else if (object instanceof Message.ConfigUpdate) {
             reloadLocalConfig((Message.ConfigUpdate) object);
-        } else if (object instanceof Message.PlayerTransfer) {
-            handlePlayerTransfer((Message.PlayerTransfer) object);
         } else if (object instanceof Message.PermissionSync) {
             handlePermissionSync((Message.PermissionSync) object);
         } else if (object instanceof Message.WrapperTask) {
@@ -335,8 +256,16 @@ public class Wrapper {
 
     private void handleRegisterAck(Message.WrapperRegisterAck ack) {
         if (ack.success) {
+            masterEndpoints.confirm();
             ConsoleScreenManager.printToTerminal(ConsoleColors.GREEN + ConsoleColors.PREFIX +
                     ConsoleColors.getCurrentTime() + " [OK] Registrierung bestaetigt von Master: " + ack.masterId);
+        } else if ("DUPLICATE_ID".equals(ack.reason)) {
+            ConsoleScreenManager.printToTerminal(ConsoleColors.RED + ConsoleColors.PREFIX +
+                    ConsoleColors.getCurrentTime() + " Wrapper-ID " + wrapperId + " ist schon vergeben - data/wrapper-id loeschen oder CloudWrapper.Id setzen");
+        } else if ("STANDBY".equals(ack.reason)) {
+            ConsoleScreenManager.printToTerminal(ConsoleColors.YELLOW + ConsoleColors.PREFIX +
+                    ConsoleColors.getCurrentTime() + " Master " + ack.masterId + " ist Standby");
+            masterEndpoints.next();
         } else {
             ConsoleScreenManager.printToTerminal(ConsoleColors.RED + ConsoleColors.PREFIX +
                     ConsoleColors.getCurrentTime() + " Registrierung abgelehnt - stimmt CloudMaster.Network.WrapperToken "
@@ -474,18 +403,6 @@ public class Wrapper {
         }
     }
 
-    private void handlePlayerTransfer(Message.PlayerTransfer transfer) {
-        ConsoleScreenManager.printToTerminal(ConsoleColors.PREFIX + ConsoleColors.getCurrentTime() +
-                " Spieler-Transfer: " + transfer.playerUuid + " von " + transfer.fromServer +
-                " zu " + transfer.toServer);
-
-        // Forward to appropriate server
-        Serverprocess server = managedServers.get(transfer.toServer);
-        if (server != null) {
-            server.sendCommand("transfer " + transfer.playerUuid);
-        }
-    }
-
     private void handlePermissionSync(Message.PermissionSync sync) {
         if (sync == null || sync.playerUuid == null || sync.playerUuid.isBlank()) {
             return;
@@ -505,6 +422,10 @@ public class Wrapper {
 
     private void startServer(String serverName, String groupName, int port, int attempt) {
         if (shuttingDown) {
+            return;
+        }
+        if (!de.kallifabio.cloud.libs.SafeNames.isSafe(serverName) || !de.kallifabio.cloud.libs.SafeNames.isSafe(groupName)) {
+            CentralLogger.warn("Security", "Start mit ungueltigem Namen abgelehnt: " + serverName + " / " + groupName);
             return;
         }
         if (stopInProgress.contains(serverName)) {
@@ -691,7 +612,8 @@ public class Wrapper {
         reconnecting = true;
         reconnectAttempts++;
 
-        if (reconnectAttempts > MAX_RECONNECT_ATTEMPTS) {
+        if (reconnectAttempts > MAX_RECONNECT_ATTEMPTS && Master.getInstance() != null
+                && (masterEndpoints == null || !masterEndpoints.hasFailover())) {
             ConsoleScreenManager.printToTerminal(ConsoleColors.RED + ConsoleColors.PREFIX +
                     ConsoleColors.getCurrentTime() + " Maximale Anzahl an Verbindungsversuchen erreicht");
             return;
@@ -867,7 +789,7 @@ public class Wrapper {
     }
 
     private String generateWrapperId() {
-        return "Wrapper-" + UUID.randomUUID().toString().substring(0, 8);
+        return WrapperIdentity.resolve(new ConfigManager().getMaster("CloudWrapper.Id"), java.nio.file.Path.of("data", "wrapper-id"));
     }
 
     private String detectHostname() {
@@ -1010,6 +932,7 @@ public class Wrapper {
         message.status = status;
         Serverprocess process = managedServers.get(serverName);
         if (process != null) {
+            message.port = process.getPort();
             message.groupName = process.getGroupName();
             message.playerCount = process.getPlayerCount();
             message.maxPlayers = process.getMaxPlayers();

@@ -257,6 +257,8 @@ public class ConfigManager {
             serverGroupsData.set("ServerGroup.Proxy.Ram", 512);
             serverGroupsData.set("ServerGroup.Proxy.MaxPlayers", 500);
             serverGroupsData.set("ServerGroup.Proxy.Software", "proxy");
+            serverGroupsData.set("ServerGroup.Proxy.Download", "bungeecord");
+            serverGroupsData.set("ServerGroup.Proxy.Version", "latest");
             serverGroupsData.set("ServerGroup.Proxy.JavaArgs", List.of());
             serverGroupsData.set("ServerGroup.Proxy.StartArgs", List.of());
             serverGroupsData.set("ServerGroup.Proxy.Dynamic", false);
@@ -275,6 +277,7 @@ public class ConfigManager {
             serverGroupsData.set("ServerGroup.Lobby.Ram", 1024);
             serverGroupsData.set("ServerGroup.Lobby.MaxPlayers", 100);
             serverGroupsData.set("ServerGroup.Lobby.Software", "paper");
+            serverGroupsData.set("ServerGroup.Lobby.Version", "latest");
             serverGroupsData.set("ServerGroup.Lobby.JavaArgs", List.of());
             serverGroupsData.set("ServerGroup.Lobby.StartArgs", List.of("--nogui"));
             serverGroupsData.set("ServerGroup.Lobby.Dynamic", true);
@@ -347,20 +350,15 @@ public class ConfigManager {
             clusterConfigFile.getParentFile().mkdirs();
             clusterConfigFile.createNewFile();
 
-            // Cluster Configuration
-            clusterConfigData.set("Cluster.Enabled", true);
-            clusterConfigData.set("Cluster.Mode", "MULTI_MASTER");
-            clusterConfigData.set("Cluster.HeartbeatInterval", 5000);
-            clusterConfigData.set("Cluster.HeartbeatTimeout", 15000);
-            clusterConfigData.set("Cluster.ElectionTimeout", 5000);
-
-            // Peer Discovery
-            clusterConfigData.set("Cluster.Discovery.Method", "STATIC");
-            clusterConfigData.set("Cluster.Discovery.Peers", new String[]{});
-
-            // Split-Brain Prevention
-            clusterConfigData.set("Cluster.SplitBrain.PreventionEnabled", true);
-            clusterConfigData.set("Cluster.SplitBrain.QuorumSize", 2);
+            // Multi-Master (Aktiv/Standby). Braucht auf allen Mastern dieselbe MySQL-Datenbank und denselben
+            // CloudMaster.Network.WrapperToken.
+            clusterConfigData.set("Cluster.Enabled", false);
+            clusterConfigData.set("Cluster.Mode", "ACTIVE_PASSIVE");
+            clusterConfigData.set("Cluster.NodeId", "");
+            clusterConfigData.set("Cluster.ApiUrl", "");
+            clusterConfigData.set("Cluster.LeaseTtlSeconds", 15);
+            clusterConfigData.set("Cluster.SyncSeconds", 20);
+            clusterConfigData.set("Cluster.TakeoverSettleSeconds", 30);
 
             clusterConfigData.save(clusterConfigFile);
             ConsoleScreenManager.printToTerminal(ConsoleColors.PREFIX + ConsoleColors.getCurrentTime() +
@@ -563,6 +561,11 @@ public class ConfigManager {
     }
 
     public Map<String, Object> upsertCloudSign(Map<String, Object> request) {
+        return upsertCloudSign(request, true);
+    }
+
+    /** @param versioned false fuer reine Heartbeats: die aendern nichts, was man zurueckrollen moechte. */
+    public Map<String, Object> upsertCloudSign(Map<String, Object> request, boolean versioned) {
         request = applySelectorTemplate(request == null ? Map.of() : request);
         String selectorType = normalizeSelectorType(defaultString(request.get("selectorType"), defaultString(request.get("type"), "SIGN")));
         String id = stringValue(request.get("id"));
@@ -571,7 +574,9 @@ public class ConfigManager {
         }
         String safeId = sanitizeYamlKey(id);
         String base = "Signs." + safeId;
-        createSelectorVersion("upsert_" + safeId);
+        if (versioned) {
+            createSelectorVersion("upsert_" + safeId);
+        }
         boolean hasExplicitLocation = request.containsKey("world")
                 || request.containsKey("x")
                 || request.containsKey("y")
@@ -940,6 +945,64 @@ public class ConfigManager {
         return Math.max(0, masterConfigData.getInt("CloudWrapper.MinFreeRamMb", 256));
     }
 
+    public int getServerStopTimeoutSeconds() {
+        return Math.max(1, masterConfigData.getInt("CloudMaster.Servers.StopTimeoutSeconds", 30));
+    }
+
+    /** So lange darf ein Wrapper weg sein, bevor seine Server als ausgefallen gelten. */
+    public int getWrapperReconnectGraceSeconds() {
+        return Math.max(0, masterConfigData.getInt("CloudMaster.Recovery.WrapperReconnectGraceSeconds", 45));
+    }
+
+    public boolean isClusterEnabled() {
+        // Der Modus ist Teil der Bedingung: alte Installationen haben "Enabled: true, Mode: MULTI_MASTER" aus der
+        // frueheren, funktionslosen Vorlage und sollen dadurch nicht ploetzlich im Cluster laufen.
+        return clusterConfigData.getBoolean("Cluster.Enabled", false)
+                && "ACTIVE_PASSIVE".equalsIgnoreCase(clusterConfigData.getString("Cluster.Mode", ""));
+    }
+
+    /** Fester Name dieses Masters im Cluster; beim ersten Mal erzeugt und gespeichert. */
+    public String getClusterNodeId(String fallback) {
+        String id = clusterConfigData.getString("Cluster.NodeId", "");
+        if (id == null || id.isBlank()) {
+            id = fallback;
+            clusterConfigData.set("Cluster.NodeId", id);
+            try {
+                clusterConfigData.save(clusterConfigFile);
+            } catch (java.io.IOException e) {
+                de.kallifabio.cloud.libs.logging.CentralLogger.warn("Config", "Cluster.yml nicht gespeichert: " + e.getMessage());
+            }
+        }
+        return id.length() > 64 ? id.substring(0, 64) : id;
+    }
+
+    /** Adresse, unter der die anderen Master und die Plugins die API dieses Masters erreichen. */
+    public String getClusterApiUrl(String masterHost) {
+        String url = clusterConfigData.getString("Cluster.ApiUrl", "");
+        if (url != null && !url.isBlank()) {
+            return url.trim().replaceAll("/+$", "");
+        }
+        return (isApiTlsEnabled() ? "https://" : "http://") + masterHost + ":" + getApiPort();
+    }
+
+    public int getClusterLeaseTtlSeconds() {
+        return Math.max(6, clusterConfigData.getInt("Cluster.LeaseTtlSeconds", 15));
+    }
+
+    public int getClusterSyncSeconds() {
+        return Math.max(5, clusterConfigData.getInt("Cluster.SyncSeconds", 20));
+    }
+
+    /** So lange wartet ein uebernehmender Master auf die Wrapper, bevor er selbst Server startet. */
+    public int getClusterTakeoverSettleSeconds() {
+        return Math.max(0, clusterConfigData.getInt("Cluster.TakeoverSettleSeconds", 30));
+    }
+
+    /** Weitere Master als "host" oder "host:tcpPort", die ein Wrapper der Reihe nach probiert. */
+    public java.util.List<String> getMasterFailoverHosts() {
+        return masterConfigData.getStringList("CloudMaster.Network.FailoverHosts");
+    }
+
     public boolean isModulesEnabled() {
         return masterConfigData.getBoolean("CloudMaster.Modules.Enabled", true);
     }
@@ -1036,6 +1099,41 @@ public class ConfigManager {
 
     public String getServerGroupPriority(String groupName) {
         return resolveStringSetting(groupName, "Priority", "NORMAL");
+    }
+
+    /** Persistent = feste Identitaet auf einem Wrapper. Vorgabe: statische Gruppen ausser Proxys. */
+    /** Download-Quelle der Gruppe (paper, velocity, ...), falls "Software" sie nicht schon nennt. */
+    public String getGroupDownload(String groupName) {
+        return String.valueOf(serverGroupsData.getString("ServerGroup." + groupName + ".Download", "")).trim();
+    }
+
+    /** "latest", ein Praefix wie "1.21" oder eine genaue Version; leer = nichts automatisch laden. */
+    public String getGroupVersion(String groupName) {
+        return String.valueOf(serverGroupsData.getString("ServerGroup." + groupName + ".Version", "")).trim();
+    }
+
+    public boolean isSoftwareAutoDownload() {
+        return masterConfigData.getBoolean("CloudMaster.Software.AutoDownload", true);
+    }
+
+    public boolean isDockerGroup(String groupName) {
+        return "docker".equalsIgnoreCase(String.valueOf(serverGroupsData.getString("ServerGroup." + groupName + ".Runtime", "")).trim());
+    }
+
+    /** {@code ServerGroup.X.StartTimeoutSeconds}; leer = allgemeine Vorgabe. */
+    public java.util.Optional<Integer> getGroupStartTimeoutSeconds(String groupName) {
+        int seconds = serverGroupsData.getInt("ServerGroup." + groupName + ".StartTimeoutSeconds", 0);
+        return seconds > 0 ? java.util.Optional.of(seconds) : java.util.Optional.empty();
+    }
+
+    public boolean isPersistentGroup(String groupName) {
+        String explicit = serverGroupsData.getString("ServerGroup." + groupName + ".Persistent", "");
+        if (explicit != null && !explicit.isBlank()) {
+            return Boolean.parseBoolean(explicit.trim());
+        }
+        boolean dynamic = "true".equalsIgnoreCase(getServergroup("ServerGroup." + groupName + ".Dynamic"));
+        return !dynamic && serverGroupsData.contains("ServerGroup." + groupName)
+                && !de.kallifabio.cloud.software.ServerSoftware.resolve(getSoftwareForGroup(groupName), groupName).isProxy();
     }
 
     public boolean isMaintenanceMode(String groupName) {
@@ -1190,6 +1288,29 @@ public class ConfigManager {
         return changed;
     }
 
+    /** Template-Speicher (Modul TemplateStorage): standardmaessig aus. */
+    private boolean addTemplateStorageDefaults() {
+        String base = "CloudMaster.TemplateStorage.";
+        boolean changed = false;
+        changed |= setIfMissing(masterConfigData, base + "Type", "none");
+        changed |= setIfMissing(masterConfigData, base + "AutoPullMinutes", 0);
+        changed |= setIfMissing(masterConfigData, base + "S3.Endpoint", "");
+        changed |= setIfMissing(masterConfigData, base + "S3.Region", "us-east-1");
+        changed |= setIfMissing(masterConfigData, base + "S3.Bucket", "");
+        changed |= setIfMissing(masterConfigData, base + "S3.Prefix", "templates");
+        changed |= setIfMissing(masterConfigData, base + "S3.AccessKey", "");
+        changed |= setIfMissing(masterConfigData, base + "S3.SecretKey", "");
+        changed |= setIfMissing(masterConfigData, base + "S3.PathStyle", true);
+        changed |= setIfMissing(masterConfigData, base + "Sftp.Host", "");
+        changed |= setIfMissing(masterConfigData, base + "Sftp.Port", 22);
+        changed |= setIfMissing(masterConfigData, base + "Sftp.Username", "");
+        changed |= setIfMissing(masterConfigData, base + "Sftp.Password", "");
+        changed |= setIfMissing(masterConfigData, base + "Sftp.PrivateKey", "");
+        changed |= setIfMissing(masterConfigData, base + "Sftp.Path", "templates");
+        changed |= setIfMissing(masterConfigData, base + "Sftp.HostKeyFingerprint", "");
+        return changed;
+    }
+
     private void ensureConfigVersion() {
         String current = masterConfigData.getString("CloudMaster.ConfigVersion", "");
         boolean changed = false;
@@ -1197,6 +1318,7 @@ public class ConfigManager {
             masterConfigData.set("CloudMaster.ConfigVersion", CONFIG_VERSION);
             changed = true;
         }
+        changed |= addTemplateStorageDefaults();
         if (!masterConfigData.contains("CloudMaster.Network.TcpPort")) {
             masterConfigData.set("CloudMaster.Network.TcpPort", 54555);
             changed = true;
@@ -1306,6 +1428,12 @@ public class ConfigManager {
         if (!masterConfigData.contains("CloudMaster.Recovery.Quarantine.AutoRestartQuarantined")) {
             masterConfigData.set("CloudMaster.Recovery.Quarantine.AutoRestartQuarantined", false);
             changed = true;
+        }
+        for (String pluginKey : new String[]{"CloudMaster.API.ProxyPluginKey", "CloudMaster.API.LobbyPluginKey"}) {
+            if (masterConfigData.getString(pluginKey, "").isBlank()) {
+                masterConfigData.set(pluginKey, java.util.UUID.randomUUID().toString());
+                changed = true;
+            }
         }
         if (!masterConfigData.contains("CloudMaster.Network.WrapperToken")) {
             masterConfigData.set("CloudMaster.Network.WrapperToken", java.util.UUID.randomUUID().toString().replace("-", "") + java.util.UUID.randomUUID().toString().replace("-", ""));
@@ -1486,6 +1614,11 @@ public class ConfigManager {
             String timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS"));
             String fileName = timestamp + "-" + safeName(reason) + ".yml";
             Files.copy(signsFile.toPath(), versionDir.resolve(fileName), StandardCopyOption.REPLACE_EXISTING);
+            try (java.util.stream.Stream<Path> versions = Files.list(versionDir)) {
+                for (Path old : versions.sorted(java.util.Comparator.reverseOrder()).skip(100).toList()) {
+                    Files.deleteIfExists(old);
+                }
+            }
         } catch (IOException ignored) {
         }
     }

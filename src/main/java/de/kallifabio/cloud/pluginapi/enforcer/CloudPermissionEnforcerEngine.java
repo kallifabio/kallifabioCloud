@@ -55,6 +55,9 @@ public final class CloudPermissionEnforcerEngine {
 
         try {
             CloudPermissionProfileInfo profile = cachedOrLoad(subject.uniqueId());
+            if (explicitlyDenied(profile.permissions(), permission)) {
+                return CloudPermissionDecision.deny(permission, CloudPermissionDecision.EXPLICIT_DENY, profile);
+            }
             boolean allowed = matches(profile.permissions(), permission);
             return allowed
                     ? CloudPermissionDecision.allow(permission, "cloud permission matched", profile)
@@ -83,6 +86,25 @@ public final class CloudPermissionEnforcerEngine {
     private CloudPermissionProfileInfo cachedProfile(UUID uniqueId) {
         CachedProfile cached = cache.get(uniqueId);
         return cached == null ? null : cached.profile();
+    }
+
+    /** Ein ausdrueckliches Verbot ("-node" oder "-prefix.*") darf durch keine allgemeinere Erlaubnis aufgehoben werden. */
+    static boolean explicitlyDenied(List<String> grantedPermissions, String requestedPermission) {
+        if (grantedPermissions == null || requestedPermission == null) {
+            return false;
+        }
+        String requested = requestedPermission.trim().toLowerCase(Locale.ROOT);
+        for (String raw : grantedPermissions) {
+            if (raw == null || !raw.trim().startsWith("-")) {
+                continue;
+            }
+            String denied = raw.trim().substring(1).toLowerCase(Locale.ROOT);
+            if (denied.equals(requested)
+                    || (denied.endsWith(".*") && requested.startsWith(denied.substring(0, denied.length() - 1)))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean matches(List<String> grantedPermissions, String requestedPermission) {
