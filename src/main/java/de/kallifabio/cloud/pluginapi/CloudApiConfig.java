@@ -6,6 +6,7 @@ import java.util.Objects;
 public final class CloudApiConfig {
 
     private final String baseUrl;
+    private final java.util.List<String> fallbackUrls;
     private final String apiKey;
     private final Duration connectTimeout;
     private final Duration readTimeout;
@@ -19,6 +20,7 @@ public final class CloudApiConfig {
         this.readTimeout = builder.readTimeout;
         this.writeTimeout = builder.writeTimeout;
         this.userAgent = builder.userAgent;
+        this.fallbackUrls = java.util.List.copyOf(builder.fallbackUrls);
     }
 
     public static Builder builder(String baseUrl, String apiKey) {
@@ -45,6 +47,11 @@ public final class CloudApiConfig {
         return writeTimeout;
     }
 
+    /** Weitere Master bei Multi-Master. */
+    public java.util.List<String> fallbackUrls() {
+        return fallbackUrls;
+    }
+
     public String userAgent() {
         return userAgent;
     }
@@ -65,6 +72,7 @@ public final class CloudApiConfig {
         private Duration readTimeout = Duration.ofSeconds(10);
         private Duration writeTimeout = Duration.ofSeconds(10);
         private String userAgent = "KalliCloud-PluginApi/1.0";
+        private java.util.List<String> fallbackUrls = java.util.List.of();
 
         private Builder(String baseUrl, String apiKey) {
             this.baseUrl = baseUrl;
@@ -83,6 +91,11 @@ public final class CloudApiConfig {
 
         public Builder writeTimeout(Duration writeTimeout) {
             this.writeTimeout = Objects.requireNonNull(writeTimeout, "writeTimeout");
+            return this;
+        }
+
+        public Builder fallbackUrls(java.util.List<String> urls) {
+            this.fallbackUrls = urls == null ? java.util.List.of() : urls.stream().filter(u -> u != null && !u.isBlank()).toList();
             return this;
         }
 

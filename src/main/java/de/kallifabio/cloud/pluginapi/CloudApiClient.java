@@ -21,10 +21,12 @@ public final class CloudApiClient implements AutoCloseable {
 
     private final CloudApiConfig config;
     private final HttpClient httpClient;
+    private final de.kallifabio.cloud.pluginapi.core.ApiFailover failover;
     private final Gson gson;
 
     public CloudApiClient(CloudApiConfig config) {
         this.config = Objects.requireNonNull(config, "config");
+        this.failover = new de.kallifabio.cloud.pluginapi.core.ApiFailover(config.baseUrl(), config.fallbackUrls());
         this.gson = new Gson();
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(config.connectTimeout())
@@ -114,7 +116,7 @@ public final class CloudApiClient implements AutoCloseable {
 
     private String executeText(HttpRequest request, String endpoint) {
         try {
-            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            HttpResponse<String> response = failover.send(httpClient, request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
             String responseText = response.body() == null ? "" : response.body();
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 String errorMessage = extractErrorMessage(responseText);

@@ -272,6 +272,13 @@ public class LoadBalancerManager {
         return tpsOk && cpuOk && memoryOk;
     }
 
+    /** Kann genau dieser Wrapper die Gruppe jetzt aufnehmen? Fuer persistente Server, die nicht umziehen duerfen. */
+    public boolean canHost(WrapperConnection wrapper, String groupName) {
+        int requiredMemory = Math.max(256, master.getConfigManager().getRamForGroup(groupName));
+        return isNodeAllowed(wrapper, groupName) && canScheduleOnWrapper(wrapper, requiredMemory)
+                && !isWrapperDraining(wrapper.getWrapperId());
+    }
+
     public WrapperConnection getBestWrapperForServer(String groupName) {
         int requiredMemory = Math.max(256, master.getConfigManager().getRamForGroup(groupName));
         Comparator<WrapperConnection> order = schedulingOrder(groupName, requiredMemory);

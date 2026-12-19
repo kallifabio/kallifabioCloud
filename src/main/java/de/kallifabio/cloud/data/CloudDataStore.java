@@ -59,6 +59,26 @@ public class CloudDataStore {
         CentralLogger.info("DataStore", "Initialized backend " + backendType);
     }
 
+    /** Direkter Start gegen eine JDBC-Datenbank (Integrationstests). */
+    synchronized void initializeJdbc(BackendType type, String url, String user, String password) {
+        backendType = type;
+        initJdbc(url, user, password);
+        createTablesIfNeeded();
+    }
+
+    /** Die SQL-Verbindung (fuer die Cluster-Sperre), null beim Mongo-Backend. */
+    public javax.sql.DataSource jdbcDataSource() {
+        return dataSource;
+    }
+
+    public boolean isMySql() {
+        return backendType == BackendType.MYSQL;
+    }
+
+    HikariDataSource jdbc() {
+        return dataSource;
+    }
+
     public synchronized void shutdown() {
         lobbyStore = null;
         if (dataSource != null) {
@@ -127,13 +147,34 @@ public class CloudDataStore {
         mongoDatabase = mongoClient.getDatabase(db);
     }
 
+    /** Spalten, die Teil eines Schluessels sind: MySQL kann TEXT dafuer nicht verwenden. */
+    private static final java.util.regex.Pattern KEY_COLUMNS = java.util.regex.Pattern.compile(
+            "\\b(player_uuid|friend_uuid|target_uuid|requester_uuid|group_name|party_id|permission|id|name|clan_name) TEXT");
+
+    /**
+     * Die Tabellen sind in SQLite-Schreibweise notiert. MySQL verlangt fuer Schluessel VARCHAR mit Laenge, erlaubt
+     * Vorgaben fuer TEXT nur als Ausdruck in Klammern, und TEXT fasst nur 64 KB (JSON-Spalten brauchen mehr).
+     */
+    static String dialect(String ddl, boolean mysql) {
+        if (!mysql) {
+            return ddl;
+        }
+        String result = KEY_COLUMNS.matcher(ddl).replaceAll("$1 VARCHAR(128)");
+        result = result.replaceAll("_json TEXT DEFAULT ('[^']*')", "_json MEDIUMTEXT DEFAULT ($1)");
+        return result.replaceAll("\\bTEXT DEFAULT ('[^']*')", "TEXT DEFAULT ($1)");
+    }
+
+    private void create(Statement statement, String ddl) throws SQLException {
+        statement.executeUpdate(dialect(ddl, backendType == BackendType.MYSQL));
+    }
+
     private void createTablesIfNeeded() {
         if (backendType == BackendType.MONGO) {
             return;
         }
 
         try (Connection c = dataSource.getConnection(); Statement s = c.createStatement()) {
-            s.executeUpdate("CREATE TABLE IF NOT EXISTS player_data (" +
+            create(s, "CREATE TABLE IF NOT EXISTS player_data (" +
                     "player_uuid TEXT PRIMARY KEY," +
                     "coins INTEGER DEFAULT 0," +
                     "stats_json TEXT DEFAULT '{}'," +
@@ -141,7 +182,7 @@ public class CloudDataStore {
                     "last_server TEXT DEFAULT ''," +
                     "last_seen BIGINT DEFAULT 0)");
 
-            s.executeUpdate("CREATE TABLE IF NOT EXISTS queue_entries (" +
+            create(s, "CREATE TABLE IF NOT EXISTS queue_entries (" +
                     "group_name TEXT NOT NULL," +
                     "player_uuid TEXT NOT NULL," +
                     "player_name TEXT NOT NULL," +
@@ -149,18 +190,18 @@ public class CloudDataStore {
                     "queued_at BIGINT NOT NULL," +
                     "PRIMARY KEY (group_name, player_uuid))");
 
-            s.executeUpdate("CREATE TABLE IF NOT EXISTS friends (" +
+            create(s, "CREATE TABLE IF NOT EXISTS friends (" +
                     "player_uuid TEXT NOT NULL," +
                     "friend_uuid TEXT NOT NULL," +
                     "PRIMARY KEY (player_uuid, friend_uuid))");
 
-            s.executeUpdate("CREATE TABLE IF NOT EXISTS party_members (" +
+            create(s, "CREATE TABLE IF NOT EXISTS party_members (" +
                     "party_id TEXT NOT NULL," +
                     "player_uuid TEXT NOT NULL," +
                     "leader INTEGER DEFAULT 0," +
                     "PRIMARY KEY (party_id, player_uuid))");
 
-            s.executeUpdate("CREATE TABLE IF NOT EXISTS permission_groups (" +
+            create(s, "CREATE TABLE IF NOT EXISTS permission_groups (" +
                     "group_name TEXT PRIMARY KEY," +
                     "parent_group TEXT DEFAULT ''," +
                     "weight INTEGER DEFAULT 0," +
@@ -168,25 +209,25 @@ public class CloudDataStore {
                     "suffix TEXT DEFAULT ''," +
                     "permissions_json TEXT DEFAULT '[]')");
 
-            s.executeUpdate("CREATE TABLE IF NOT EXISTS player_permission_groups (" +
+            create(s, "CREATE TABLE IF NOT EXISTS player_permission_groups (" +
                     "player_uuid TEXT NOT NULL," +
                     "group_name TEXT NOT NULL," +
                     "PRIMARY KEY (player_uuid, group_name))");
 
-            s.executeUpdate("CREATE TABLE IF NOT EXISTS temp_permissions (" +
+            create(s, "CREATE TABLE IF NOT EXISTS temp_permissions (" +
                     "player_uuid TEXT NOT NULL," +
                     "permission TEXT NOT NULL," +
                     "expires_at BIGINT NOT NULL," +
                     "PRIMARY KEY (player_uuid, permission))");
 
-            s.executeUpdate("CREATE TABLE IF NOT EXISTS friend_requests (" +
+            create(s, "CREATE TABLE IF NOT EXISTS friend_requests (" +
                     "target_uuid TEXT NOT NULL," +
                     "requester_uuid TEXT NOT NULL," +
                     "expires_at BIGINT NOT NULL," +
                     "created_at BIGINT NOT NULL," +
                     "PRIMARY KEY (target_uuid))");
 
-            s.executeUpdate("CREATE TABLE IF NOT EXISTS party_invites (" +
+            create(s, "CREATE TABLE IF NOT EXISTS party_invites (" +
                     "target_uuid TEXT NOT NULL," +
                     "party_id TEXT NOT NULL," +
                     "inviter_uuid TEXT NOT NULL," +
@@ -194,7 +235,7 @@ public class CloudDataStore {
                     "created_at BIGINT NOT NULL," +
                     "PRIMARY KEY (target_uuid))");
 
-            s.executeUpdate("CREATE TABLE IF NOT EXISTS punishments (" +
+            create(s, "CREATE TABLE IF NOT EXISTS punishments (" +
                     "id TEXT PRIMARY KEY," +
                     "target_uuid TEXT NOT NULL," +
                     "target_name TEXT DEFAULT ''," +
@@ -209,7 +250,7 @@ public class CloudDataStore {
                     "expires_at BIGINT DEFAULT 0," +
                     "active INTEGER DEFAULT 1)");
 
-            s.executeUpdate("CREATE TABLE IF NOT EXISTS clans (" +
+            create(s, "CREATE TABLE IF NOT EXISTS clans (" +
                     "name TEXT PRIMARY KEY," +
                     "tag TEXT DEFAULT ''," +
                     "owner_uuid TEXT NOT NULL," +
@@ -223,7 +264,7 @@ public class CloudDataStore {
                     "moderators_json TEXT DEFAULT '[]'," +
                     "members_json TEXT DEFAULT '[]')");
 
-            s.executeUpdate("CREATE TABLE IF NOT EXISTS clan_invites (" +
+            create(s, "CREATE TABLE IF NOT EXISTS clan_invites (" +
                     "clan_name TEXT NOT NULL," +
                     "target_uuid TEXT NOT NULL," +
                     "inviter_uuid TEXT NOT NULL," +
@@ -288,6 +329,11 @@ public class CloudDataStore {
         }
     }
 
+    /** "BAN" soll auch TEMPBAN aufheben, "MUTE" auch TEMPMUTE. */
+    static String punishmentPattern(String typeLike) {
+        return typeLike.contains("%") ? typeLike : "%" + typeLike.toUpperCase(java.util.Locale.ROOT);
+    }
+
     public PlayerData getPlayerData(String uuid) {
         if (backendType == BackendType.MONGO) {
             Document doc = mongoDatabase.getCollection("player_data").find(Filters.eq("player_uuid", uuid)).first();
@@ -308,7 +354,8 @@ public class CloudDataStore {
             }
         } catch (SQLException e) {
             CentralLogger.error("DataStore", "Failed to load player data", e);
-            return new PlayerData(uuid);
+            // Kein leerer Datensatz: der wuerde beim naechsten Speichern Coins und Statistiken ueberschreiben.
+            throw new IllegalStateException("Player data could not be loaded", e);
         }
     }
 
@@ -994,6 +1041,10 @@ public class CloudDataStore {
         }
         if (backendType == BackendType.MONGO) {
             Document filter = new Document("target_uuid", targetUuid).append("active", true);
+            if (typeLike != null && !typeLike.isBlank()) {
+                // wie SQL: "BAN" trifft BAN, TEMPBAN und IPBAN - aber keine Mutes oder Warnungen
+                filter.append("type", new Document("$regex", punishmentPattern(typeLike).replace("%", "")));
+            }
             return (int) mongoDatabase.getCollection("punishments")
                     .updateMany(filter, new Document("$set", new Document("active", false)))
                     .getModifiedCount();
@@ -1003,7 +1054,7 @@ public class CloudDataStore {
         try (Connection c = dataSource.getConnection(); PreparedStatement ps = c.prepareStatement(sql)) {
             ps.setString(1, targetUuid);
             if (typeLike != null && !typeLike.isBlank()) {
-                ps.setString(2, typeLike);
+                ps.setString(2, punishmentPattern(typeLike));
             }
             return ps.executeUpdate();
         } catch (SQLException e) {

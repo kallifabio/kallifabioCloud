@@ -9,6 +9,7 @@ public class PermissionProfile {
     public String primaryGroup = "default";
     public String prefix = "";
     public String suffix = "";
+    public int weight;
 
     public PermissionProfile(String playerUuid) {
         this.playerUuid = playerUuid;

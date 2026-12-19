@@ -92,6 +92,17 @@
             <version>1.5.7</version>
         </dependency>
         <dependency>
+            <groupId>com.github.mwiede</groupId>
+            <artifactId>jsch</artifactId>
+            <version>2.28.9</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.sshd</groupId>
+            <artifactId>sshd-sftp</artifactId>
+            <version>2.21.0</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>
             <version>5.10.2</version>
@@ -133,8 +144,14 @@
                         </goals>
                         <configuration>
                             <transformers>
+                                <!-- Ohne das ueberschreibt der SQLite-Treiber den MySQL-Treiber in META-INF/services. -->
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
                                     <mainClass>de.kallifabio.cloud.Launcher</mainClass>
+                                    <!-- JSch liefert z.B. Ed25519/X25519 ueber META-INF/versions. -->
+                                    <manifestEntries>
+                                        <Multi-Release>true</Multi-Release>
+                                    </manifestEntries>
                                 </transformer>
                             </transformers>
                             <filters>
@@ -158,6 +175,17 @@
             <resource>
                 <directory>src/main/resources</directory>
                 <filtering>true</filtering>
+                <excludes>
+                    <exclude>dashboard/**</exclude>
+                </excludes>
+            </resource>
+            <resource>
+                <!-- Ohne Filtern: sonst ersetzt Maven ${name}, ${id} usw. in den JavaScript-Vorlagen. -->
+                <directory>src/main/resources</directory>
+                <filtering>false</filtering>
+                <includes>
+                    <include>dashboard/**</include>
+                </includes>
             </resource>
         </resources>
     </build>

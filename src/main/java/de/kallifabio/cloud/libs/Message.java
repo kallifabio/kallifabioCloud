@@ -19,6 +19,7 @@ public class Message {
         public String status;
         public int playerCount;
         public int maxPlayers;
+        public int port;
 
         public ServerStatusMessage() {}
     }
@@ -120,6 +121,7 @@ public class Message {
         public String masterId;
         public boolean success;
         public String assignedId;
+        public String reason;
         public WrapperRegisterAck() {}
     }
 

@@ -42,14 +42,26 @@ class LobbyProfileStoreTest {
 
     @BeforeEach
     void setUp() throws Exception {
+        // Mit -Dcloud.test.mysql.url laufen dieselben Tests gegen echtes MySQL (Tabellen werden dabei neu angelegt).
+        String mysqlUrl = System.getProperty("cloud.test.mysql.url", "");
+        boolean mysql = mysqlUrl.startsWith("jdbc:mysql:");
         HikariConfig hc = new HikariConfig();
-        hc.setJdbcUrl("jdbc:sqlite:" + tmp.resolve("lobby.db").toString().replace("\\", "/"));
+        hc.setJdbcUrl(mysql ? mysqlUrl : "jdbc:sqlite:" + tmp.resolve("lobby.db").toString().replace("\\", "/"));
+        if (mysql) {
+            hc.setUsername(System.getProperty("cloud.test.mysql.user", "root"));
+            hc.setPassword(System.getProperty("cloud.test.mysql.password", ""));
+        }
         hc.setMaximumPoolSize(10);
         ds = new HikariDataSource(hc);
         try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
-            LobbyProfileStore.createTables(s, false);
+            if (mysql) {
+                for (String table : new String[]{"lobby_player", "lobby_stat", "lobby_doc", "lobby_request"}) {
+                    s.executeUpdate("DROP TABLE IF EXISTS " + table);
+                }
+            }
+            LobbyProfileStore.createTables(s, mysql);
         }
-        store = new LobbyProfileStore(ds, false);
+        store = new LobbyProfileStore(ds, mysql);
     }
 
     @AfterEach

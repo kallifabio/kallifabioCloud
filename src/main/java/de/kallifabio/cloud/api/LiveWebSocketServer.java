@@ -27,6 +27,7 @@ public class LiveWebSocketServer extends WebSocketServer {
     private Supplier<Map<String, Object>> snapshotSupplier;
     private Predicate<String> apiKeyValidator;
     private Predicate<String> headerKeyValidator;
+    private java.util.function.BooleanSupplier accepting = () -> true;
 
     public LiveWebSocketServer(int port) {
         super(new InetSocketAddress(port));
@@ -45,6 +46,17 @@ public class LiveWebSocketServer extends WebSocketServer {
         this.headerKeyValidator = headerKeyValidator;
     }
 
+    /** Multi-Master: ein Standby nimmt keine Verbindungen an - dort kaeme nie ein Ereignis an. */
+    public void setAccepting(java.util.function.BooleanSupplier accepting) {
+        this.accepting = accepting;
+    }
+
+    public void disconnectAll(String reason) {
+        for (WebSocket connection : getConnections()) {
+            connection.close(1012, reason);
+        }
+    }
+
     public void configureTls(SSLContext sslContext) {
         if (sslContext != null) {
             setWebSocketFactory(new DefaultSSLWebSocketServerFactory(sslContext));
@@ -53,6 +65,10 @@ public class LiveWebSocketServer extends WebSocketServer {
 
     @Override
     public void onOpen(WebSocket conn, ClientHandshake handshake) {
+        if (!accepting.getAsBoolean()) {
+            conn.close(1013, "standby");
+            return;
+        }
         if (!isAuthorized(handshake)) {
             conn.close(1008, "Unauthorized");
             return;

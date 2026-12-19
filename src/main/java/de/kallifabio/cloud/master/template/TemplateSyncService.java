@@ -22,7 +22,6 @@ import java.util.zip.ZipOutputStream;
 public final class TemplateSyncService {
 
     private static final long HASH_CACHE_MS = 15_000L;
-    private static final java.util.regex.Pattern SAFE_NAME = java.util.regex.Pattern.compile("[A-Za-z0-9_.-]{1,64}");
 
     private record CachedHash(String hash, long computedAt) {
     }
@@ -35,7 +34,7 @@ public final class TemplateSyncService {
     }
 
     public static boolean isSafeGroupName(String name) {
-        return name != null && SAFE_NAME.matcher(name).matches() && !name.equals(".") && !name.equals("..");
+        return de.kallifabio.cloud.libs.SafeNames.isSafe(name);
     }
 
     /** Fingerabdruck ueber Pfad, Groesse und Aenderungszeit aller Dateien (ohne die Dateien selbst zu lesen). */

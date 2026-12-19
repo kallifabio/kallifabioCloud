@@ -166,6 +166,8 @@ public class CommandHandler {
         registerWithAlias("backup", new de.kallifabio.cloud.commands.core.BackupCommand(), "backups");
         registerWithAlias("apikey", new de.kallifabio.cloud.commands.core.ApiKeyCommand(), "apikeys", "keys");
         registerWithAlias("crashloop", new de.kallifabio.cloud.commands.groups.CrashLoopCommand(), "crashloops");
+        registerCommand("persistent", new de.kallifabio.cloud.commands.server.PersistentCommand());
+        registerCommand("software", new de.kallifabio.cloud.commands.templates.SoftwareCommand());
         registerWithAlias("webhooktest", webhookTest);
         registerWithAlias("groups", groups, "gp");
         registerWithAlias("creategroup", createGroup);

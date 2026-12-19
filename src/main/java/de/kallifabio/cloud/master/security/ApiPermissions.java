@@ -27,8 +27,10 @@ public final class ApiPermissions {
     public static final String GROUPS_MANAGE = "groups.manage";
     public static final String TEMPLATES_MANAGE = "templates.manage";
     public static final String CONFIG_WRITE = "config.write";
+    public static final String FILES_READ = "files.read";
     public static final String FILES_WRITE = "files.write";
     public static final String PLAYERS_WRITE = "players.write";
+    public static final String EVENTS_WRITE = "events.write";
     public static final String SELECTORS_WRITE = "selectors.write";
     public static final String PERMISSIONS_MANAGE = "permissions.manage";
     public static final String MODULES_MANAGE = "modules.manage";
@@ -47,6 +49,11 @@ public final class ApiPermissions {
             Map.entry(BACKUPS_CREATE, 2),
             Map.entry(KEYS_MANAGE, 4)
     );
+
+    /** Feste Rollen fuer die eigenen Cloud-Plugins: genau das, was sie aufrufen, nichts Administratives. */
+    public static final Map<String, Set<String>> PLUGIN_ROLES = Map.of(
+            "plugin-proxy", Set.of(READ, PLAYERS_WRITE, EVENTS_WRITE),
+            "plugin-lobby", Set.of(READ, PLAYERS_WRITE, SELECTORS_WRITE, EVENTS_WRITE));
 
     private static final Set<String> BUILT_IN_ROLES = Set.of("VIEWER", "OPERATOR", "ADMIN", "OWNER");
 
@@ -86,6 +93,10 @@ public final class ApiPermissions {
         }
         if (p.startsWith("/audit/log")) {
             return AUDIT_READ;
+        }
+        // Dateien enthalten Plugin-Configs mit API-Keys: Lesen nur mit ADMIN bzw. files.read
+        if (!mutating && (p.startsWith("/files") || p.startsWith("/file/"))) {
+            return FILES_READ;
         }
         if (!mutating) {
             return READ;
@@ -135,6 +146,12 @@ public final class ApiPermissions {
         if (p.startsWith("/modules")) {
             return MODULES_MANAGE;
         }
+        if (p.startsWith("/events")) {
+            return EVENTS_WRITE;
+        }
+        if (p.startsWith("/proxy")) {
+            return PLAYERS_WRITE;
+        }
         if (p.startsWith("/players") || p.startsWith("/player") || p.startsWith("/party") || p.startsWith("/friends")
                 || p.startsWith("/clans") || p.startsWith("/clan") || p.startsWith("/punishments")
                 || p.startsWith("/queue") || p.startsWith("/lobby")) {
@@ -171,7 +188,7 @@ public final class ApiPermissions {
     public static Set<String> knownPermissions() {
         return Set.of(READ, SERVERS_CONTROL, WRAPPERS_DRAIN, ALERTS_CLEAR, WEBHOOK_TEST, CONSOLE_SEND,
                 BACKUPS_CREATE, BACKUPS_RESTORE, RECOVERY_MANAGE, GROUPS_MANAGE, TEMPLATES_MANAGE, CONFIG_WRITE,
-                FILES_WRITE, PLAYERS_WRITE, SELECTORS_WRITE, PERMISSIONS_MANAGE, MODULES_MANAGE, AUDIT_READ,
+                FILES_READ, FILES_WRITE, PLAYERS_WRITE, EVENTS_WRITE, SELECTORS_WRITE, PERMISSIONS_MANAGE, MODULES_MANAGE, AUDIT_READ,
                 KEYS_MANAGE, ADMIN);
     }
 }

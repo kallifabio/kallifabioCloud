@@ -47,12 +47,21 @@ public final class ApiKeyStore {
         load();
     }
 
+    /** Liest die Datei neu (nach dem Abgleich mit einem anderen Master). */
+    public synchronized void reload() {
+        byHash.clear();
+        byId.clear();
+        roles.clear();
+        load();
+    }
+
     public synchronized CreatedKey create(String name, String role, long expiresAt, String createdBy) {
         if (name == null || name.isBlank()) {
             throw new IllegalArgumentException("name required");
         }
         String normalizedRole = normalizeRole(role);
-        if (!ApiPermissions.isBuiltInRole(normalizedRole) && !roles.containsKey(normalizedRole.toLowerCase(Locale.ROOT))) {
+        if (!ApiPermissions.isBuiltInRole(normalizedRole) && !roles.containsKey(normalizedRole.toLowerCase(Locale.ROOT))
+                && !ApiPermissions.PLUGIN_ROLES.containsKey(normalizedRole.toLowerCase(Locale.ROOT))) {
             throw new IllegalArgumentException("Unknown role: " + role);
         }
         if ("OWNER".equals(normalizedRole)) {
@@ -178,7 +187,7 @@ public final class ApiKeyStore {
         if (!normalized.matches("[a-z0-9_-]{2,32}")) {
             throw new IllegalArgumentException("Role name must match [a-z0-9_-]{2,32}");
         }
-        if (ApiPermissions.isBuiltInRole(normalized)) {
+        if (ApiPermissions.isBuiltInRole(normalized) || ApiPermissions.PLUGIN_ROLES.containsKey(normalized)) {
             throw new IllegalArgumentException("Built-in roles cannot be redefined");
         }
         Set<String> cleaned = new TreeSet<>();
@@ -221,6 +230,10 @@ public final class ApiKeyStore {
     }
 
     public synchronized Set<String> permissionsOf(String role) {
+        Set<String> pluginRole = ApiPermissions.PLUGIN_ROLES.get(role == null ? "" : role.toLowerCase(Locale.ROOT));
+        if (pluginRole != null) {
+            return new TreeSet<>(pluginRole);
+        }
         Set<String> perms = roles.get(role == null ? "" : role.toLowerCase(Locale.ROOT));
         return perms == null ? Set.of() : new TreeSet<>(perms);
     }

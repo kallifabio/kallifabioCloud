@@ -8,6 +8,12 @@ public record CloudPermissionDecision(
         String reason,
         CloudPermissionProfileInfo profile
 ) {
+    public static final String EXPLICIT_DENY = "explicitly denied";
+
+    public boolean isExplicitDeny() {
+        return !allowed && EXPLICIT_DENY.equals(reason);
+    }
+
     public static CloudPermissionDecision allow(String permission, String reason, CloudPermissionProfileInfo profile) {
         return new CloudPermissionDecision(true, permission, reason, profile);
     }

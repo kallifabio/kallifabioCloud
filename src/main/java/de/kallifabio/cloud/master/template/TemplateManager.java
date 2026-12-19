@@ -20,6 +20,7 @@ import java.util.stream.Stream;
 public class TemplateManager {
 
     public List<String> calculateDiff(String groupName) {
+        de.kallifabio.cloud.libs.SafeNames.require(groupName, "groupName");
         Path template = Path.of("templates", groupName);
         Path backup = Path.of("templates_backup", groupName);
         List<String> changed = new ArrayList<>();
@@ -52,6 +53,7 @@ public class TemplateManager {
     }
 
     public String createSnapshot(String groupName) {
+        de.kallifabio.cloud.libs.SafeNames.require(groupName, "groupName");
         Path template = Path.of("templates", groupName);
         if (!Files.exists(template)) {
             return null;
@@ -70,6 +72,8 @@ public class TemplateManager {
     }
 
     public boolean rollback(String groupName, String version) {
+        de.kallifabio.cloud.libs.SafeNames.require(groupName, "groupName");
+        de.kallifabio.cloud.libs.SafeNames.require(version, "version");
         Path source = Path.of("templates_versions", groupName, version);
         Path target = Path.of("templates", groupName);
         if (!Files.exists(source)) {
@@ -89,6 +93,7 @@ public class TemplateManager {
     }
 
     public void applyIncrementalBackup(String groupName) {
+        de.kallifabio.cloud.libs.SafeNames.require(groupName, "groupName");
         Path template = Path.of("templates", groupName);
         Path backup = Path.of("templates_backup", groupName);
         if (!Files.exists(template)) {

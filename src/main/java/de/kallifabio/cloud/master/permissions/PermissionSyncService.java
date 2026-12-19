@@ -49,6 +49,7 @@ public class PermissionSyncService {
         if (!groups.isEmpty()) {
             PermissionGroup primary = groups.get(0);
             profile.primaryGroup = primary.name;
+            profile.weight = primary.weight;
             profile.prefix = primary.prefix == null ? "" : primary.prefix;
             profile.suffix = primary.suffix == null ? "" : primary.suffix;
         }
@@ -81,6 +82,6 @@ public class PermissionSyncService {
         sync.targetServer = master.getPlayerSessionManager().getCurrentServer(playerUuid);
         sync.timestamp = System.currentTimeMillis();
 
-        master.getServer().sendToAllTCP(sync);
+        master.sendToWrappers(sync);
     }
 }

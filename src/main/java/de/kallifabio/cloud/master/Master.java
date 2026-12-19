@@ -17,6 +17,7 @@ import de.kallifabio.cloud.libs.Message;
 import de.kallifabio.cloud.config.ConfigManager;
 import de.kallifabio.cloud.libs.console.ConsoleScreenManager;
 import de.kallifabio.cloud.libs.logging.CentralLogger;
+import de.kallifabio.cloud.master.persistent.PersistentServerRegistry;
 import de.kallifabio.cloud.master.cluster.ClusterManager;
 import de.kallifabio.cloud.master.backup.BackupManager;
 import de.kallifabio.cloud.master.events.EventTimelineService;
@@ -72,6 +73,12 @@ public class Master {
     private ServerLifecycleOrchestrator lifecycleOrchestrator;
     private IncidentReportService incidentReportService;
     private BackupManager backupManager;
+    private final de.kallifabio.cloud.master.player.TransferService transferService = new de.kallifabio.cloud.master.player.TransferService();
+    private final de.kallifabio.cloud.master.player.ProxyRelayService proxyRelayService = new de.kallifabio.cloud.master.player.ProxyRelayService();
+    private final PersistentServerRegistry persistentServers = new PersistentServerRegistry(java.nio.file.Path.of("data", "persistent-servers.json"));
+    private final Map<String, String> waitingPersistent = new ConcurrentHashMap<>();
+    private de.kallifabio.cloud.master.software.SoftwareManager softwareManager;
+    private final Set<String> waitingForSoftware = ConcurrentHashMap.newKeySet();
     private final de.kallifabio.cloud.master.backup.RemoteBackupTasks remoteBackupTasks = new de.kallifabio.cloud.master.backup.RemoteBackupTasks();
     private CrashLoopGuard crashLoopGuard;
     private OverloadGuard overloadGuard;
@@ -98,7 +105,6 @@ public class Master {
 
     // Cluster State
     private String masterId = UUID.randomUUID().toString();
-    private boolean isPrimaryMaster = true;
     private Set<String> clusterPeers = ConcurrentHashMap.newKeySet();
     private static final long SERVER_HEARTBEAT_TIMEOUT_MS = 30000;
     private static final long SERVER_STARTING_TIMEOUT_MS = 120000;
@@ -118,6 +124,8 @@ public class Master {
         this.dataStore.initialize(configManager);
         this.playerSessionManager = new PlayerSessionManager(dataStore);
         this.templateManager = new TemplateManager();
+        this.softwareManager = new de.kallifabio.cloud.master.software.SoftwareManager(configManager,
+                new de.kallifabio.cloud.master.software.SoftwareDownloader(), java.nio.file.Path.of(""));
         this.permissionSyncService = new PermissionSyncService(this, dataStore);
         this.permissionEnforcer = new PermissionEnforcer(permissionSyncService);
         this.eventTimelineService = new EventTimelineService();
@@ -189,92 +197,7 @@ public class Master {
     }
 
     private void registerKryoClasses(Kryo kryo) {
-        kryo.setReferences(false);
-        kryo.setRegistrationRequired(false);
-
-        // Basis-Klassen
-        kryo.register(HashMap.class);
-        kryo.register(ArrayList.class);
-        kryo.register(String[].class);
-
-        // Server Status & Listen
-        kryo.register(Message.ServerStatusMessage.class);
-        kryo.register(Message.ServerListRequest.class);
-        kryo.register(Message.ServerListResponse.class);
-        kryo.register(Message.ServerInfo.class);
-
-        // Server Commands & Heartbeat
-        kryo.register(Message.ServerCommand.class);
-        kryo.register(Message.PluginHeartbeat.class);
-
-        // Wrapper Management
-        kryo.register(Message.WrapperRegister.class);
-        kryo.register(Message.WrapperRegisterAck.class);
-        kryo.register(Message.WrapperHeartbeat.class);
-        kryo.register(Message.WrapperCommand.class);
-        kryo.register(Message.Ping.class);
-        kryo.register(Message.Pong.class);
-
-        // Server Metrics
-        kryo.register(Message.ServerMetrics.class);
-        kryo.register(Message.ServerLoadUpdate.class);
-
-        // Player Management
-        kryo.register(Message.PlayerJoinRequest.class);
-        kryo.register(Message.PlayerJoinResponse.class);
-        kryo.register(Message.PlayerConnectRequest.class);
-        kryo.register(Message.PlayerConnectResponse.class);
-        kryo.register(Message.PlayerTransfer.class);
-
-        // Queue Management
-        kryo.register(Message.QueueUpdate.class);
-        kryo.register(Message.QueueKeepAlive.class);
-        kryo.register(Message.ServerLog.class);
-        kryo.register(Message.PermissionSync.class);
-        kryo.register(Message.PlayerNotification.class);
-
-        // Cluster Management
-        kryo.register(Message.ClusterSync.class);
-        kryo.register(Message.ClusterHeartbeat.class);
-        kryo.register(Message.MasterElection.class);
-
-        // Auto-Scaling
-        kryo.register(Message.ScalingDecision.class);
-        kryo.register(Message.ResourceRequest.class);
-
-        // Monitoring
-        kryo.register(Message.HealthCheck.class);
-        kryo.register(Message.Alert.class);
-
-        // Template Sync
-        kryo.register(Message.TemplateSyncRequest.class);
-        kryo.register(Message.TemplateSyncResponse.class);
-
-        // Configuration
-        kryo.register(Message.ConfigUpdate.class);
-
-        // Backup & Recovery
-        kryo.register(Message.BackupRequest.class);
-        kryo.register(Message.RestoreRequest.class);
-
-        // Performance
-        kryo.register(Message.PerformanceProfile.class);
-
-        // Cross-Master
-        kryo.register(Message.CrossMasterRequest.class);
-        kryo.register(Message.CrossMasterResponse.class);
-
-        // Database
-        kryo.register(Message.DatabaseSync.class);
-
-        // API
-        kryo.register(Message.APIRequest.class);
-        kryo.register(Message.APIResponse.class);
-
-        // Arrays für byte[]
-        kryo.register(Message.WrapperTask.class);
-        kryo.register(Message.WrapperTaskResult.class);
-        kryo.register(byte[].class);
+        de.kallifabio.cloud.libs.KryoRegistry.register(kryo);
     }
 
     // Port Management Methods
@@ -334,6 +257,11 @@ public class Master {
                 " Initialisiere Enterprise-Komponenten...");
 
         clusterManager = new ClusterManager(this, masterId);
+        clusterManager.start();
+        if (clusterManager.isEnabled()) {
+            // Auch beim Start: ein Vorgaenger kann noch laufende Server haben, die sich erst melden muessen.
+            settleUntil = System.currentTimeMillis() + configManager.getClusterTakeoverSettleSeconds() * 1000L;
+        }
         autoScalingManager = new AutoScalingManager(this, configManager);
         monitoringService = new MonitoringService(this);
         loadBalancerManager = new LoadBalancerManager(this);
@@ -384,7 +312,82 @@ public class Master {
         });
     }
 
+    private volatile long lastUnregisteredWarnAt;
+
+    /**
+     * Vor der Registrierung (mit gueltigem Wrapper-Token) wird ausschliesslich die Registrierung selbst verarbeitet.
+     * Alles andere wuerde sonst jedem, der den TCP-Port erreicht, erlauben, Server zu starten und zu stoppen.
+     */
+    static boolean isAllowedFrom(boolean registeredWrapper, Object message) {
+        return registeredWrapper || message instanceof Message.WrapperRegister;
+    }
+
+    /** Verschiebt einen Spieler: der Proxy, auf dem er ist, holt den Auftrag ab und verbindet ihn. */
+    public void requestTransfer(String playerUuid, String targetServer, String reason) {
+        transferService.request(playerUuid, targetServer, reason);
+        playerSessionManager.assignServer(playerUuid, targetServer);
+    }
+
+    public de.kallifabio.cloud.master.player.TransferService getTransferService() {
+        return transferService;
+    }
+
+    public de.kallifabio.cloud.master.software.SoftwareManager getSoftwareManager() {
+        return softwareManager;
+    }
+
+    public PersistentServerRegistry getPersistentServers() {
+        return persistentServers;
+    }
+
+    public Map<String, String> getWaitingPersistentServers() {
+        return Map.copyOf(waitingPersistent);
+    }
+
+    /** Startet wartende persistente Server, sobald ihr Wrapper da ist. */
+    private void startWaitingPersistentServers() {
+        if (shuttingDown || !isActiveMaster()) {
+            return;
+        }
+        waitingPersistent.forEach((serverName, groupName) -> {
+            var pin = persistentServers.pin(serverName).orElse(null);
+            WrapperConnection wrapper = pin == null ? null : getWrapperById(pin.wrapperId());
+            if (pin == null || (wrapper != null && loadBalancerManager.canHost(wrapper, groupName))) {
+                waitingPersistent.remove(serverName);
+                startServer(serverName, groupName);
+            }
+        });
+    }
+
+    public de.kallifabio.cloud.master.player.ProxyRelayService getProxyRelayService() {
+        return proxyRelayService;
+    }
+
+    /** Adresse, unter der ein Proxy die Backends dieses Wrappers erreicht. */
+    public String routeHostOf(String wrapperId) {
+        return resolveWrapperRouteHost(wrapperId);
+    }
+
+    /** Broadcast nur an registrierte Wrapper (nie an beliebige offene Verbindungen). */
+    public void sendToWrappers(Object message) {
+        for (WrapperConnection wrapper : connectedWrappers.values()) {
+            wrapper.connection.sendTCP(message);
+        }
+    }
+
     private void handleMessage(Connection connection, Object object) {
+        if (object instanceof com.esotericsoftware.kryonet.FrameworkMessage) {
+            return; // KeepAlive usw. von KryoNet selbst
+        }
+        if (!isAllowedFrom(connectedWrappers.containsKey(connection.getID()), object)) {
+            long now = System.currentTimeMillis();
+            if (now - lastUnregisteredWarnAt > 10_000L) {
+                lastUnregisteredWarnAt = now;
+                CentralLogger.warn("Security", "Nachricht " + object.getClass().getSimpleName()
+                        + " von nicht registrierter Verbindung verworfen: " + connection.getRemoteAddressTCP());
+            }
+            return;
+        }
         if (object instanceof Message.WrapperTaskResult result) {
             remoteBackupTasks.complete(result.taskId, result.success, result.message, null);
             if (!result.success) {
@@ -414,8 +417,6 @@ public class Master {
             handlePlayerConnectRequest(connection, (Message.PlayerConnectRequest) object);
         } else if (object instanceof Message.QueueKeepAlive) {
             handleQueueKeepAlive((Message.QueueKeepAlive) object);
-        } else if (object instanceof Message.ClusterSync) {
-            handleClusterSync(connection, (Message.ClusterSync) object);
         } else if (object instanceof Message.ServerListRequest) {
             handleServerListRequest(connection, (Message.ServerListRequest) object);
         } else if (object instanceof Message.PluginHeartbeat) {
@@ -494,6 +495,36 @@ public class Master {
             connection.close();
             return;
         }
+        if (!isActiveMaster()) {
+            Message.WrapperRegisterAck standby = new Message.WrapperRegisterAck();
+            standby.masterId = masterId;
+            standby.success = false;
+            standby.reason = "STANDBY";
+            connection.sendTCP(standby);
+            connection.close();
+            return;
+        }
+        // Feste IDs: eine alte Verbindung desselben Rechners ersetzen, eine doppelt vergebene ID ablehnen.
+        for (Map.Entry<Integer, WrapperConnection> other : new ArrayList<>(connectedWrappers.entrySet())) {
+            if (!other.getValue().wrapperId.equals(message.wrapperId) || other.getKey() == connection.getID()) {
+                continue;
+            }
+            var previous = other.getValue().connection.getRemoteAddressTCP();
+            var current = connection.getRemoteAddressTCP();
+            if (previous != null && current != null && !previous.getAddress().equals(current.getAddress())) {
+                CentralLogger.warn("Security", "Wrapper-ID " + message.wrapperId + " ist schon von " + previous + " verbunden - "
+                        + current + " abgelehnt (data/wrapper-id wurde wohl mitkopiert)");
+                Message.WrapperRegisterAck duplicate = new Message.WrapperRegisterAck();
+                duplicate.masterId = masterId;
+                duplicate.success = false;
+                duplicate.reason = "DUPLICATE_ID";
+                connection.sendTCP(duplicate);
+                connection.close();
+                return;
+            }
+            connectedWrappers.remove(other.getKey());
+            other.getValue().connection.close();
+        }
         WrapperConnection wrapper = new WrapperConnection(
                 message.wrapperId,
                 connection,
@@ -523,7 +554,6 @@ public class Master {
         ack.assignedId = message.wrapperId;
         connection.sendTCP(ack);
 
-        clusterManager.notifyWrapperJoined(wrapper);
         resyncRoutesAfterWrapperJoin(wrapper);
     }
 
@@ -585,6 +615,11 @@ public class Master {
                     wrapperId,
                     configManager.getRamForGroup(message.groupName)
             );
+            if (message.port > 0) {
+                instance.port = message.port;
+                serverPorts.put(message.serverName, message.port);
+                usedPorts.add(message.port);
+            }
             runningServers.put(message.serverName, instance);
             ConsoleScreenManager.printToTerminal(ConsoleColors.PREFIX + ConsoleColors.getCurrentTime() +
                     " Wiederhergestellt nach Reconnect: " + message.serverName + " (" + message.groupName + ")");
@@ -853,10 +888,6 @@ public class Master {
         return fullBypass || target.maxPlayers <= 0 || target.playerCount < target.maxPlayers;
     }
 
-    private void handleClusterSync(Connection connection, Message.ClusterSync sync) {
-        clusterManager.handleSyncMessage(sync);
-    }
-
     private void handleServerLog(Message.ServerLog log) {
         String source = "Server/" + log.serverName;
         if ("ERROR".equalsIgnoreCase(log.level)) {
@@ -922,13 +953,7 @@ public class Master {
             return;
         }
 
-        Message.PlayerTransfer transfer = new Message.PlayerTransfer();
-        transfer.playerUuid = request.playerUuid;
-        transfer.fromServer = request.fromServer;
-        transfer.toServer = target;
-        transfer.reason = "Manual switch";
-        server.sendToAllTCP(transfer);
-        playerSessionManager.assignServer(request.playerUuid, target);
+        requestTransfer(request.playerUuid, target, "Manual switch");
         sendConnectResponse(connection, request.playerUuid, true, target, "Switch initiated");
     }
 
@@ -950,7 +975,7 @@ public class Master {
                     shuttingDown ? "INFO" : "WARNING",
                     "Wrapper disconnected", Map.of("wrapperId", wrapper.wrapperId, "shuttingDown", shuttingDown));
 
-            if (!shuttingDown) {
+            if (!shuttingDown && isActiveMaster()) {
                 runningServers.values().stream()
                         .filter(s -> s.wrapperId.equals(wrapper.wrapperId))
                         .toList()
@@ -962,12 +987,90 @@ public class Master {
                                 cleanupStoppedServer(s, restartInProgress.contains(s.serverName));
                                 return;
                             }
-                            handleServerFailure(s, true);
                         });
+                scheduleWrapperLossCheck(wrapper.wrapperId);
             }
-
-            clusterManager.notifyWrapperLeft(wrapper);
         }
+    }
+
+    private volatile long settleUntil;
+
+    boolean isActiveMaster() {
+        return clusterManager == null || clusterManager.isPrimary();
+    }
+
+    /** Fuehrend und nach einer Uebernahme lange genug, dass alle Wrapper ihre laufenden Server gemeldet haben. */
+    private boolean isSettled() {
+        return isActiveMaster() && System.currentTimeMillis() >= settleUntil;
+    }
+
+    /** Uebernahme: erst die Wrapper einsammeln, dann skalieren und fehlende Server starten - sonst gaebe es Duplikate. */
+    public void onBecamePrimary() {
+        int settleSeconds = configManager.getClusterTakeoverSettleSeconds();
+        settleUntil = System.currentTimeMillis() + settleSeconds * 1000L;
+        configManager.reloadAllConfigs();
+        autoScalingManager.reloadPolicies();
+        persistentServers.reload();
+        var api = de.kallifabio.cloud.Launcher.getApiServer();
+        if (api != null) {
+            api.reloadApiKeys();
+        }
+        eventTimelineService.publish("CLUSTER_TAKEOVER", "cluster", "WARNING", "This master is now primary",
+                Map.of("masterId", clusterManager.nodeId()));
+        executorService.schedule(() -> {
+            if (isSettled()) autoStartServers();
+        }, settleSeconds + 1L, TimeUnit.SECONDS);
+    }
+
+    /** Ruecktritt: Wrapper loslassen und den Zustand vergessen. Die Serverprozesse laufen dabei weiter. */
+    public void onBecameStandby() {
+        for (WrapperConnection wrapper : new ArrayList<>(connectedWrappers.values())) {
+            wrapper.connection.close();
+        }
+        connectedWrappers.clear();
+        for (String serverName : new ArrayList<>(runningServers.keySet())) {
+            loadBalancerManager.releaseServerReservation(serverName);
+            Integer port = serverPorts.remove(serverName);
+            if (port != null) {
+                releasePort(port);
+            }
+        }
+        runningServers.clear();
+        stopInProgress.clear();
+        restartInProgress.clear();
+        restartRetryCounts.clear();
+        var api = de.kallifabio.cloud.Launcher.getApiServer();
+        if (api != null) {
+            api.dropLiveClients();
+        }
+        eventTimelineService.publish("CLUSTER_STANDBY", "cluster", "WARNING", "This master is now standby", Map.of());
+    }
+
+    private final Set<String> wrappersInGrace = ConcurrentHashMap.newKeySet();
+
+    private long getMaxStopWaitMs() {
+        return (configManager.getServerStopTimeoutSeconds() + 60L) * 1000L;
+    }
+
+    /**
+     * Ein kurzer Netzwerkaussetzer ist kein Ausfall: die Serverprozesse laufen auf dem Wrapper weiter. Erst wenn er
+     * nach der Schonfrist nicht wieder da ist, werden seine Server als abgestuerzt behandelt - sonst gaebe es Duplikate.
+     */
+    private void scheduleWrapperLossCheck(String wrapperId) {
+        int grace = configManager.getWrapperReconnectGraceSeconds();
+        if (!wrappersInGrace.add(wrapperId)) {
+            return;
+        }
+        executorService.schedule(() -> {
+            wrappersInGrace.remove(wrapperId);
+            if (shuttingDown || connectedWrappers.values().stream().anyMatch(w -> w.wrapperId.equals(wrapperId))) {
+                return;
+            }
+            runningServers.values().stream()
+                    .filter(s -> s.wrapperId.equals(wrapperId))
+                    .toList()
+                    .forEach(s -> handleServerFailure(s, true));
+        }, grace, TimeUnit.SECONDS);
     }
 
     public boolean isProxyGroup(String groupName) {
@@ -1086,7 +1189,7 @@ public class Master {
         }, 10, 10, TimeUnit.SECONDS);
 
         executorService.scheduleAtFixedRate(() -> {
-            autoScalingManager.evaluate();
+            if (isSettled()) autoScalingManager.evaluate();
         }, 30, 30, TimeUnit.SECONDS);
 
         executorService.scheduleAtFixedRate(() -> {
@@ -1094,19 +1197,15 @@ public class Master {
         }, 60, 60, TimeUnit.SECONDS);
 
         executorService.scheduleAtFixedRate(() -> {
-            clusterManager.syncClusterState();
-        }, 5, 5, TimeUnit.SECONDS);
-
-        executorService.scheduleAtFixedRate(() -> {
-            playerQueueManager.processQueue();
+            if (isActiveMaster()) playerQueueManager.processQueue();
         }, 1, 1, TimeUnit.SECONDS);
 
         executorService.scheduleAtFixedRate(() -> {
-            syncActivePermissionProfiles();
+            if (isActiveMaster()) syncActivePermissionProfiles();
         }, 60, 60, TimeUnit.SECONDS);
 
         executorService.scheduleAtFixedRate(() -> {
-            cleanupPendingSocialRequests();
+            if (isActiveMaster()) cleanupPendingSocialRequests();
         }, 60, 60, TimeUnit.SECONDS);
 
         executorService.scheduleWithFixedDelay(() -> {
@@ -1118,7 +1217,8 @@ public class Master {
 
         executorService.scheduleWithFixedDelay(() -> {
             try {
-                processDeferredStarts();
+                if (isSettled()) processDeferredStarts();
+                startWaitingPersistentServers();
             } catch (Exception e) {
                 CentralLogger.warn("Overload", "Deferred start processing failed: " + e.getMessage());
             }
@@ -1128,6 +1228,7 @@ public class Master {
         if (autoBackupHours > 0) {
             executorService.scheduleAtFixedRate(() -> {
                 try {
+                    if (!isActiveMaster()) return;
                     backupManager.createBackup(BackupManager.SCOPE_TEMPLATES, null, null, "auto", false);
                     backupManager.pruneBackups(configManager.getBackupKeepLast());
                 } catch (Exception e) {
@@ -1145,13 +1246,18 @@ public class Master {
 
         // Auto-Start configured servers after 10 seconds
         int autoStartDelay = configManager.getAutoStartDelay();
+        if (clusterManager.isEnabled()) {
+            autoStartDelay = Math.max(autoStartDelay, configManager.getClusterTakeoverSettleSeconds() + 1);
+        }
         executorService.schedule(() -> {
-            autoStartServers();
+            if (isSettled()) autoStartServers();
         }, autoStartDelay, TimeUnit.SECONDS);
 
         if (configManager.isModulesEnabled()) {
             moduleManager.registerBuiltIn("CloudflareDns", "1.0", "Haelt A-Records der Proxys bei Cloudflare aktuell",
                     new de.kallifabio.cloud.module.builtin.CloudflareDnsModule());
+            moduleManager.registerBuiltIn("TemplateStorage", "1.0", "Templates auf S3-Speicher oder SFTP",
+                    new de.kallifabio.cloud.module.builtin.TemplateStorageModule());
             moduleManager.loadAll();
         }
 
@@ -1250,12 +1356,27 @@ public class Master {
         }
     }
 
+    /** Pro Gruppe einstellbar; Container brauchen mehr Zeit (Image laden, Welt ueber die Ordnerfreigabe erzeugen). */
+    private long startingTimeoutMs(String groupName) {
+        return configManager.getGroupStartTimeoutSeconds(groupName)
+                .map(seconds -> seconds * 1000L)
+                .orElseGet(() -> configManager.isDockerGroup(groupName)
+                        ? Math.max(600_000L, getServerStartingTimeoutMs()) : getServerStartingTimeoutMs());
+    }
+
     private void checkServerHealth() {
-        if (shuttingDown) {
+        if (shuttingDown || !isSettled()) {
             return;
         }
         long now = System.currentTimeMillis();
         for (ServerInstance server : new ArrayList<>(runningServers.values())) {
+            if (wrappersInGrace.contains(server.wrapperId)) {
+                continue;
+            }
+            // Laeuft ein Server lange stabil, zaehlen seine alten Abstuerze nicht mehr zur Quarantaene.
+            if ("ONLINE".equals(server.status) && now - server.startTime > 600_000L) {
+                serverFailureCounts.remove(server.serverName);
+            }
             if (restartInProgress.contains(server.serverName)
                     || stopInProgress.contains(server.serverName)
                     || isLifecycleTransitionStatus(server.status)) {
@@ -1266,7 +1387,7 @@ public class Master {
                         ConsoleColors.getCurrentTime() + " Kein Heartbeat von " + server.serverName +
                         " seit " + ((now - server.lastUpdate) / 1000) + "s - markiere als CRASHED");
                 handleServerFailure(server, true);
-            } else if ("STARTING".equals(server.status) && now - server.startTime > getServerStartingTimeoutMs()) {
+            } else if ("STARTING".equals(server.status) && now - server.startTime > startingTimeoutMs(server.groupName)) {
                 ConsoleScreenManager.printToTerminal(ConsoleColors.RED + ConsoleColors.PREFIX +
                         ConsoleColors.getCurrentTime() + " STARTING-Timeout bei " + server.serverName +
                         " - stoppe und starte neu");
@@ -1367,13 +1488,7 @@ public class Master {
                 .toList();
 
         for (String playerUuid : affectedPlayers) {
-            Message.PlayerTransfer transfer = new Message.PlayerTransfer();
-            transfer.playerUuid = playerUuid;
-            transfer.fromServer = failedServer.serverName;
-            transfer.toServer = fallback;
-            transfer.reason = "Server crashed";
-            server.sendToAllTCP(transfer);
-            playerSessionManager.assignServer(playerUuid, fallback);
+            requestTransfer(playerUuid, fallback, "Server crashed");
         }
 
         monitoringService.publishEvent("CRASH_PLAYER_TRANSFER", Map.of(
@@ -1381,6 +1496,11 @@ public class Master {
                 "toServer", fallback,
                 "playersTransferred", affectedPlayers.size()
         ));
+    }
+
+    /** Start nach kurzer Pause, damit der alte Prozess seinen Port sicher freigegeben hat. */
+    public void startServerDelayed(String serverName, String groupName, int delaySeconds) {
+        executorService.schedule(() -> startServer(serverName, groupName), delaySeconds, TimeUnit.SECONDS);
     }
 
     private void scheduleStartWithPortRetry(String serverName, String groupName, Integer preferredPort, int attempt) {
@@ -1401,11 +1521,12 @@ public class Master {
         }
 
         ServerInstance current = runningServers.get(serverName);
-        if (current != null && "STOPPING".equalsIgnoreCase(current.status)) {
-            long backoffSeconds = Math.min(3L, attempt);
+        if (current != null && "STOPPING".equalsIgnoreCase(current.status)
+                && System.currentTimeMillis() - current.lastStateChange < getMaxStopWaitMs()) {
+            // Solange er noch stoppt, zaehlt das nicht als Fehlversuch: ein Stop darf laenger dauern als die Port-Versuche.
             executorService.schedule(() ->
-                            scheduleStartWithPortRetry(serverName, groupName, preferredPort, attempt + 1),
-                    backoffSeconds,
+                            scheduleStartWithPortRetry(serverName, groupName, preferredPort, attempt),
+                    2,
                     TimeUnit.SECONDS);
             return;
         }
@@ -1427,6 +1548,15 @@ public class Master {
 
     public void startServer(String serverName, String groupName) {
         if (shuttingDown) {
+            return;
+        }
+        if (!isActiveMaster()) {
+            CentralLogger.warn("Cluster", "Start von " + serverName + " ignoriert: dieser Master ist Standby");
+            return;
+        }
+        // Beide Namen werden zu Verzeichnisnamen auf dem Wrapper (dynamische Ordner werden beim Start geleert)
+        if (!de.kallifabio.cloud.libs.SafeNames.isSafe(serverName) || !de.kallifabio.cloud.libs.SafeNames.isSafe(groupName)) {
+            CentralLogger.warn("Security", "Start mit ungueltigem Namen abgelehnt: " + serverName + " / " + groupName);
             return;
         }
         ServerInstance existing = runningServers.get(serverName);
@@ -1460,8 +1590,49 @@ public class Master {
             restartRetryCounts.remove(serverName);
             return;
         }
+        if (softwareManager.needsDownload(groupName)) {
+            restartInProgress.remove(serverName);
+            restartRetryCounts.remove(serverName);
+            if (waitingForSoftware.add(serverName)) {
+                ConsoleScreenManager.printToTerminal(ConsoleColors.PREFIX + ConsoleColors.getCurrentTime() +
+                        " Template " + groupName + " hat noch kein Server-Jar - wird geladen, " + serverName + " startet danach");
+                softwareManager.install(groupName, false).whenComplete((result, error) -> executorService.execute(() -> {
+                    waitingForSoftware.remove(serverName);
+                    ConsoleScreenManager.printToTerminal(ConsoleColors.PREFIX + ConsoleColors.getCurrentTime() + " " +
+                            (error == null ? result : "Download fuer " + groupName + " fehlgeschlagen: " + error.getMessage()));
+                    if (error == null) {
+                        startServer(serverName, groupName);
+                    }
+                }));
+            }
+            return;
+        }
         int requiredRam = Math.max(256, configManager.getRamForGroup(groupName));
-        WrapperConnection bestWrapper = loadBalancerManager.getBestWrapperForServer(groupName);
+        boolean persistent = configManager.isPersistentGroup(groupName);
+        PersistentServerRegistry.Pin pin = persistent ? persistentServers.pin(serverName).orElse(null) : null;
+        WrapperConnection bestWrapper;
+        if (pin == null) {
+            bestWrapper = loadBalancerManager.getBestWrapperForServer(groupName);
+        } else {
+            bestWrapper = getWrapperById(pin.wrapperId());
+            if (bestWrapper == null || !loadBalancerManager.canHost(bestWrapper, groupName)) {
+                // Die Welt liegt dort: warten statt woanders leer neu anfangen.
+                if (waitingPersistent.put(serverName, groupName) == null) {
+                    String reason = bestWrapper == null
+                            ? "ist nicht verbunden (freigeben: persistent release " + serverName + ")"
+                            : "ist gerade ausgelastet, Start folgt";
+                    ConsoleScreenManager.printToTerminal(ConsoleColors.YELLOW + ConsoleColors.PREFIX +
+                            ConsoleColors.getCurrentTime() + " " + serverName + " wartet: sein Wrapper " + pin.wrapperId() +
+                            " " + reason);
+                    eventTimelineService.publish("PERSISTENT_WAITING", "server:" + serverName, "WARNING",
+                            "Waiting for its wrapper", Map.of("server", serverName, "wrapper", pin.wrapperId()));
+                }
+                restartInProgress.remove(serverName);
+                restartRetryCounts.remove(serverName);
+                return;
+            }
+        }
+        waitingPersistent.remove(serverName);
 
         if (bestWrapper == null && overloadGuard.isEnabled() && canFitOnAnyWrapperEventually(requiredRam, groupName)) {
             // Wrapper sind nur gerade ausgelastet: Start zurueckstellen statt aufgeben.
@@ -1483,7 +1654,7 @@ public class Master {
         }
 
         // Assign port for this server - MIT SERVER-NAMEN
-        int assignedPort = assignPort(serverName, groupName);
+        int assignedPort = pin != null && pin.port() > 0 && usedPorts.add(pin.port()) ? pin.port() : assignPort(serverName, groupName);
         serverPorts.put(serverName, assignedPort);
 
         ServerInstance instance = new ServerInstance(
@@ -1508,6 +1679,9 @@ public class Master {
 
         bestWrapper.connection.sendTCP(command);
         lifecycleOrchestrator.transition(instance, ServerLifecycleState.STARTING, "start command sent");
+        if (persistent) {
+            persistentServers.assign(serverName, groupName, bestWrapper.wrapperId, assignedPort);
+        }
         monitoringService.publishEvent("SERVER_START", Map.of(
                 "server", serverName,
                 "group", groupName,
@@ -1521,6 +1695,7 @@ public class Master {
     }
 
     public void stopServer(String serverName) {
+        waitingPersistent.remove(serverName); // wartender Server soll nicht doch noch starten
         ServerInstance instance = runningServers.get(serverName);
         if (instance == null) {
             ConsoleScreenManager.printToTerminal(ConsoleColors.PREFIX + ConsoleColors.getCurrentTime() +
@@ -1638,6 +1813,10 @@ public class Master {
             }
         }
 
+        if (clusterManager != null) {
+            clusterManager.shutdown(); // Fuehrung zuerst abgeben, dann die Wrapper trennen
+        }
+
         if (server != null) {
             server.stop();
             ConsoleScreenManager.printToTerminal(ConsoleColors.PREFIX + ConsoleColors.getCurrentTime() +
@@ -1646,6 +1825,9 @@ public class Master {
 
         if (moduleManager != null) {
             moduleManager.unloadAll();
+        }
+        if (softwareManager != null) {
+            softwareManager.shutdown();
         }
         if (dataStore != null) {
             dataStore.shutdown();
@@ -1687,8 +1869,7 @@ public class Master {
     public Map<String, ServerInstance> getRunningServers() { return runningServers; }
     public Map<Integer, WrapperConnection> getConnectedWrappers() { return connectedWrappers; }
     public String getMasterId() { return masterId; }
-    public boolean isPrimaryMaster() { return isPrimaryMaster; }
-    public void setPrimaryMaster(boolean primary) { this.isPrimaryMaster = primary; }
+    public boolean isPrimaryMaster() { return isActiveMaster(); }
     public Set<String> getRestartInProgress() { return Set.copyOf(restartInProgress); }
     public Map<String, Integer> getRestartRetryCounts() { return new HashMap<>(restartRetryCounts); }
     public Map<String, Integer> getServerFailureCounts() { return new HashMap<>(serverFailureCounts); }
@@ -1952,16 +2133,26 @@ public class Master {
                 ConsoleColors.getCurrentTime() + " Konfiguration neu geladen (" + trigger + ")");
     }
 
+    /** Was jeder Spieler ohne eigene Gruppe darf: beitreten, warten, Server wechseln, /hub. */
+    private static final List<String> DEFAULT_PERMISSIONS = List.of("cloud.join", "cloud.queue", "cloud.server.switch",
+            "cloud.server.*.join", "cloud.hub");
+
     private void ensureDefaultPermissionGroup() {
         PermissionGroup existing = dataStore.getPermissionGroup("default");
         if (existing != null) {
+            // Alte Standardgruppe (nur beitreten/warten) ergaenzen: sonst durfte niemand den Server wechseln.
+            if (existing.permissions != null && new java.util.HashSet<>(existing.permissions)
+                    .equals(java.util.Set.of("cloud.join", "cloud.queue"))) {
+                existing.permissions = DEFAULT_PERMISSIONS;
+                dataStore.upsertPermissionGroup(existing);
+            }
             return;
         }
         PermissionGroup group = new PermissionGroup("default");
         group.weight = 0;
         group.prefix = "";
         group.suffix = "";
-        group.permissions = List.of("cloud.join", "cloud.queue");
+        group.permissions = DEFAULT_PERMISSIONS;
         dataStore.upsertPermissionGroup(group);
     }
 
@@ -1973,7 +2164,7 @@ public class Master {
             notification.type = "FRIEND_ONLINE";
             notification.message = playerUuid + " is now on " + serverName;
             notification.timestamp = System.currentTimeMillis();
-            server.sendToAllTCP(notification);
+            sendToWrappers(notification);
         }
     }
 

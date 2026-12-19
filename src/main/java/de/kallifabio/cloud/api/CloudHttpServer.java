@@ -178,6 +178,31 @@ public class CloudHttpServer {
         }
     }
 
+    /** Keys aus Config und Datei neu einlesen (nach einer Cluster-Uebernahme). Offene Dashboard-Sitzungen bleiben. */
+    public void dropLiveClients() {
+        if (liveWebSocketServer != null) {
+            liveWebSocketServer.disconnectAll("standby");
+        }
+    }
+
+    /** Keys aus Config und Datei neu einlesen. */
+    public synchronized void reloadApiKeys() {
+        apiKeyRoles.keySet().removeIf(key -> !dashboardSessions.containsKey(key));
+        apiKeys.clear();
+        initializeApiKeys();
+        keyStore.reload();
+    }
+
+    private void registerPluginKey(String configKey, String name, String role) {
+        Master master = Master.getInstance();
+        String key = master == null ? null : sanitizeApiKey(master.getConfigManager().getMaster(configKey));
+        if (key == null || key.isBlank()) {
+            return;
+        }
+        apiKeys.put(name, key);
+        apiKeyRoles.put(key, role);
+    }
+
     private void initializeApiKeys() {
         String configuredAdmin = Master.getInstance() != null
                 ? Master.getInstance().getConfigManager().getMaster("CloudMaster.API.AdminKey")
@@ -217,6 +242,8 @@ public class CloudHttpServer {
         }
         apiKeyRoles.put(configuredAdmin, "ADMIN");
         apiKeyRoles.put(configuredDashboard, "VIEWER");
+        registerPluginKey("CloudMaster.API.ProxyPluginKey", "proxy-plugin", "plugin-proxy");
+        registerPluginKey("CloudMaster.API.LobbyPluginKey", "lobby-plugin", "plugin-lobby");
         persistGeneratedKey("CloudMaster.API.AdminKey", configuredAdmin);
         persistGeneratedKey("CloudMaster.API.DashboardKey", configuredDashboard);
         warnIfWeakApiKey("CloudMaster.API.AdminKey", configuredAdmin);
@@ -259,6 +286,7 @@ public class CloudHttpServer {
 
         server.start();
         startLiveWebSocket(sslContext);
+        startMetricsSampler();
         ConsoleScreenManager.printToTerminal(ConsoleColors.PREFIX + ConsoleColors.getCurrentTime() +
                 " REST API gestartet auf Port " + port + (tlsEnabled ? " (TLS)" : " (HTTP)"));
     }
@@ -272,6 +300,10 @@ public class CloudHttpServer {
                 ws.setSnapshotSupplier(this::buildLiveSnapshot);
                 ws.setApiKeyValidator(this::isValidLiveToken);
                 ws.setHeaderKeyValidator(this::isKnownApiKey);
+                ws.setAccepting(() -> {
+                    Master current = Master.getInstance();
+                    return current == null || current.getClusterManager() == null || current.isPrimaryMaster();
+                });
                 if (tlsEnabled && sslContext != null) {
                     ws.configureTls(sslContext);
                 }
@@ -342,11 +374,16 @@ public class CloudHttpServer {
         registerContext("/api/v1/lifecycle", this::handleLifecycle);
         registerContext("/api/v1/wrapper/templates/manifest", this::handleWrapperTemplateManifest);
         registerContext("/api/v1/wrapper/templates/archive", this::handleWrapperTemplateArchive);
+        registerContext("/api/v1/cluster/snapshot", this::handleClusterSnapshot);
         registerContext("/api/v1/modules", this::handleModules);
         registerContext("/api/v1/network/maintenance", this::handleNetworkMaintenance);
         registerContext("/api/v1/recovery/state", this::handleRecoveryState);
         registerContext("/api/v1/recovery/unquarantine", this::handleRecoveryUnquarantine);
         registerContext("/api/v1/recovery/crashloop/resume", this::handleCrashLoopResume);
+        registerContext("/api/v1/templates/software", this::handleSoftware);
+        registerContext("/api/v1/templates/software/install", this::handleSoftwareInstall);
+        registerContext("/api/v1/recovery/persistent", this::handlePersistentServers);
+        registerContext("/api/v1/recovery/persistent/release", this::handlePersistentRelease);
         registerContext("/api/v1/incidents", this::handleIncidents);
         registerContext("/api/v1/backups", this::handleBackups);
         registerContext("/api/v1/backups/create", this::handleBackupCreate);
@@ -402,6 +439,10 @@ public class CloudHttpServer {
         registerContext("/api/v1/party/kick", this::handlePartyKick);
         registerContext("/api/v1/party/leave", this::handlePartyLeave);
         registerContext("/api/v1/party/switch", this::handlePartySwitch);
+        registerContext("/api/v1/proxy/transfers/claim", this::handleTransferClaim);
+        registerContext("/api/v1/proxy/players", this::handleProxyPlayers);
+        registerContext("/api/v1/proxy/messages", this::handleProxyMessages);
+        registerContext("/api/v1/players/transfer", this::handlePlayerTransferRequest);
         registerContext("/api/v1/punishments", this::handlePunishments);
         registerContext("/api/v1/punishments/upsert", this::handlePunishmentUpsert);
         registerContext("/api/v1/punishments/pardon", this::handlePunishmentPardon);
@@ -552,6 +593,14 @@ public class CloudHttpServer {
         return REQUEST_STATE.get().get(key);
     }
 
+    /** Was auch ein Standby beantwortet: Zustand, Metriken, Dashboard-Seite. Alles andere gehoert dem fuehrenden Master. */
+    static boolean isServedByStandby(String path) {
+        String p = path == null ? "" : path;
+        return p.equals("/") || p.startsWith("/dashboard") || p.equals("/openapi.yml") || p.equals("/metrics")
+                || p.equals("/api/v1/health") || p.equals("/api/v1/readiness") || p.equals("/api/v1/metrics/prometheus")
+                || p.equals("/api/v1/cluster") || p.equals("/api/v1/cluster/nodes");
+    }
+
     private void registerContext(String path, HttpHandler handler) {
         server.createContext(path, exchange -> {
             REQUEST_STATE.remove();
@@ -563,6 +612,13 @@ public class CloudHttpServer {
                     applyCorsHeaders(exchange);
                     exchange.getResponseHeaders().set("X-Request-Id", requestId);
                     exchange.sendResponseHeaders(204, -1);
+                    return;
+                }
+                Master current = Master.getInstance();
+                if (current != null && current.getClusterManager() != null && !current.isPrimaryMaster()
+                        && !isServedByStandby(exchange.getRequestURI().getPath())) {
+                    exchange.getResponseHeaders().set("X-Cloud-Standby", "true");
+                    sendResponse(exchange, 503, Map.of("error", "standby", "primary", current.getClusterManager().primaryApiUrl()));
                     return;
                 }
                 handler.handle(exchange);
@@ -907,6 +963,31 @@ public class CloudHttpServer {
         return ok;
     }
 
+    /** Stand fuer Standby-Master (Auth: Wrapper-Token). {@code have} = bekannter Fingerabdruck, dann 304. */
+    private void handleClusterSnapshot(HttpExchange exchange) throws IOException {
+        if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+            sendResponse(exchange, 405, Map.of("error", "Method not allowed"));
+            return;
+        }
+        if (!authenticateWrapper(exchange)) {
+            sendResponse(exchange, 403, Map.of("error", "Invalid cluster token"));
+            return;
+        }
+        var snapshot = new de.kallifabio.cloud.master.cluster.ClusterSnapshot(Path.of(""));
+        String hash = snapshot.fingerprint();
+        exchange.getResponseHeaders().set("X-Snapshot-Hash", hash);
+        if (hash.equals(parseQueryParams(exchange.getRequestURI().getQuery()).get("have"))) {
+            exchange.sendResponseHeaders(304, -1);
+            return;
+        }
+        exchange.getResponseHeaders().set("Content-Type", "application/zip");
+        exchange.sendResponseHeaders(200, 0);
+        try (OutputStream os = exchange.getResponseBody()) {
+            snapshot.write(os);
+        }
+        CentralLogger.audit("cluster", "snapshot_download", "to " + getClientIp(exchange));
+    }
+
     private void handleWrapperTemplateManifest(HttpExchange exchange) throws IOException {
         if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
             sendResponse(exchange, 405, Map.of("error", "Method not allowed"));
@@ -1199,6 +1280,8 @@ public class CloudHttpServer {
             serverInfo.put("tps", server.tps);
             serverInfo.put("cpuUsage", server.cpuUsage);
             serverInfo.put("memoryUsage", server.memoryUsage);
+            serverInfo.put("ram", server.allocatedRam); // memoryUsage ist in MB, dies ist die Zuteilung
+            serverInfo.put("proxy", master.isProxyGroup(server.groupName));
             serverInfo.put("port", server.port);
             servers.add(serverInfo);
         });
@@ -1425,7 +1508,7 @@ public class CloudHttpServer {
             if (item instanceof Map<?, ?> raw) {
                 String group = String.valueOf(raw.get("groupName") == null ? "" : raw.get("groupName"));
                 String name = String.valueOf(raw.get("serverName") == null ? "" : raw.get("serverName"));
-                if (group.toLowerCase(Locale.ROOT).contains("proxy") || name.toLowerCase(Locale.ROOT).startsWith("proxy")) {
+                if (master.isProxyGroup(group) || name.toLowerCase(Locale.ROOT).startsWith("proxy")) {
                     Map<String, Object> proxy = new LinkedHashMap<>();
                     raw.forEach((key, value) -> proxy.put(String.valueOf(key), value));
                     proxyServers.add(proxy);
@@ -2256,6 +2339,9 @@ public class CloudHttpServer {
             serverInfo.put("networkMode", server.networkMode);
             serverInfo.put("diskReadBytes", server.diskReadBytes);
             serverInfo.put("diskWriteBytes", server.diskWriteBytes);  // FIX: war server.ram
+            serverInfo.put("host", master.routeHostOf(server.wrapperId));
+            serverInfo.put("proxy", master.isProxyGroup(server.groupName));
+            serverInfo.put("maintenance", master.getConfigManager().isMaintenanceMode(server.groupName));
             serverInfo.put("port", server.port);
             serverInfo.put("lastUpdate", server.lastUpdate);  // FIX: statt getStartTime()
             servers.add(serverInfo);
@@ -2420,7 +2506,6 @@ public class CloudHttpServer {
 
         Master master = Master.getInstance();
         Map<String, Object> metrics = master.getMonitoringService().getMonitoringSnapshot();
-        addMetricsHistory(metrics);
 
         sendResponse(exchange, 200, metrics);
     }
@@ -3054,7 +3139,7 @@ public class CloudHttpServer {
             selector.put("locationMode", "FIXED");
             selector.put("autoLocation", false);
         }
-        Map<String, Object> saved = master.getConfigManager().upsertCloudSign(selector);
+        Map<String, Object> saved = master.getConfigManager().upsertCloudSign(selector, false);
         sendResponse(exchange, 200, Map.of("selector", saved));
     }
 
@@ -3381,7 +3466,17 @@ public class CloudHttpServer {
         }
 
         Master master = Master.getInstance();
-        String partyId = firstNonBlank(stringValue(req.get("partyId")), master.getDataStore().getPartyIdForPlayer(leaderUuid));
+        String currentParty = master.getDataStore().getPartyIdForPlayer(leaderUuid);
+        if (currentParty != null && !currentParty.isBlank()) {
+            // Sonst wuerde jedes Mitglied per "create" Leader und wuerfe alle anderen hinaus.
+            if (leaderUuid.equalsIgnoreCase(master.getDataStore().getPartyLeader(currentParty))) {
+                sendResponse(exchange, 200, partyState(currentParty));
+            } else {
+                sendResponse(exchange, 409, Map.of("error", "player is already in a party"));
+            }
+            return;
+        }
+        String partyId = stringValue(req.get("partyId"));
         if (partyId == null || partyId.isBlank()) {
             partyId = "party-" + leaderUuid.replace("-", "").substring(0, Math.min(8, leaderUuid.replace("-", "").length()))
                     + "-" + Long.toUnsignedString(System.currentTimeMillis(), 36);
@@ -3580,6 +3675,195 @@ public class CloudHttpServer {
         )));
     }
 
+    /** Ein Proxy meldet seine Online-Spieler und bekommt die offenen Verschiebe-Auftraege fuer sie. */
+    private void handleTransferClaim(HttpExchange exchange) throws IOException {
+        if (!authenticateRequest(exchange)) {
+            sendResponse(exchange, 401, Map.of("error", "Unauthorized"));
+            return;
+        }
+        if (!"POST".equals(exchange.getRequestMethod())) {
+            sendResponse(exchange, 405, Map.of("error", "Method not allowed"));
+            return;
+        }
+        Master master = Master.getInstance();
+        if (master == null) {
+            sendResponse(exchange, 503, Map.of("error", "Master not available"));
+            return;
+        }
+        List<String> players = new ArrayList<>();
+        Map<String, Object> claim = readJsonBody(exchange);
+        if (claim.get("players") instanceof List<?> list) {
+            list.forEach(item -> players.add(String.valueOf(item)));
+        }
+        // Anwesenheit fuer proxyuebergreifende Nachrichten: [{"uuid","name","server"}]
+        if (claim.get("details") instanceof List<?> list) {
+            for (Object item : list) {
+                if (item instanceof Map<?, ?> player) {
+                    master.getProxyRelayService().seen(stringValue(player.get("uuid"), ""), stringValue(player.get("name"), ""),
+                            stringValue(player.get("server"), ""));
+                }
+            }
+        }
+        master.getPlayerQueueManager().keepAliveOnline(players);
+        List<Map<String, Object>> transfers = new ArrayList<>();
+        for (var transfer : master.getTransferService().claim(players)) {
+            transfers.add(Map.of("playerUuid", transfer.playerUuid(), "targetServer", transfer.targetServer(),
+                    "reason", transfer.reason()));
+        }
+        List<Map<String, Object>> messages = new ArrayList<>();
+        for (var message : master.getProxyRelayService().claim(players)) {
+            messages.add(Map.of("targetUuid", message.targetUuid(), "kind", message.kind(), "text", message.text(),
+                    "fromUuid", message.fromUuid(), "fromName", message.fromName(), "data", message.data()));
+        }
+        sendResponse(exchange, 200, Map.of("transfers", transfers, "messages", messages));
+    }
+
+    /** Online-Spieler des ganzen Netzwerks; mit ?name= genau einer. */
+    private void handleSoftware(HttpExchange exchange) throws IOException {
+        if (!authenticateRequest(exchange)) {
+            sendResponse(exchange, 401, Map.of("error", "Unauthorized"));
+            return;
+        }
+        if (!"GET".equals(exchange.getRequestMethod())) {
+            sendResponse(exchange, 405, Map.of("error", "Method not allowed"));
+            return;
+        }
+        sendResponse(exchange, 200, Map.of("groups", Master.getInstance().getSoftwareManager().status()));
+    }
+
+    private void handleSoftwareInstall(HttpExchange exchange) throws IOException {
+        if (!authenticateRequest(exchange)) {
+            sendResponse(exchange, 401, Map.of("error", "Unauthorized"));
+            return;
+        }
+        if (!"POST".equals(exchange.getRequestMethod())) {
+            sendResponse(exchange, 405, Map.of("error", "Method not allowed"));
+            return;
+        }
+        Map<String, Object> request = readJsonBody(exchange);
+        String group = stringValue(request.get("group"), "");
+        Master master = Master.getInstance();
+        if (!master.getConfigManager().getAllServerGroups().contains(group)) {
+            sendResponse(exchange, 404, Map.of("error", "unknown group"));
+            return;
+        }
+        master.getSoftwareManager().install(group, Boolean.parseBoolean(String.valueOf(request.get("update"))));
+        sendResponse(exchange, 202, Map.of("started", group));
+    }
+
+    private void handlePersistentServers(HttpExchange exchange) throws IOException {
+        if (!authenticateRequest(exchange)) {
+            sendResponse(exchange, 401, Map.of("error", "Unauthorized"));
+            return;
+        }
+        if (!"GET".equals(exchange.getRequestMethod())) {
+            sendResponse(exchange, 405, Map.of("error", "Method not allowed"));
+            return;
+        }
+        Master master = Master.getInstance();
+        var waiting = master.getWaitingPersistentServers();
+        List<Map<String, Object>> servers = new ArrayList<>();
+        master.getPersistentServers().all().forEach((name, pin) -> servers.add(Map.of("serverName", name, "group", pin.group(),
+                "wrapperId", pin.wrapperId(), "port", pin.port(), "waiting", waiting.containsKey(name),
+                "status", master.getRunningServers().containsKey(name) ? master.getRunningServers().get(name).status : "OFFLINE")));
+        sendResponse(exchange, 200, Map.of("servers", servers));
+    }
+
+    private void handlePersistentRelease(HttpExchange exchange) throws IOException {
+        if (!authenticateRequest(exchange)) {
+            sendResponse(exchange, 401, Map.of("error", "Unauthorized"));
+            return;
+        }
+        if (!"POST".equals(exchange.getRequestMethod())) {
+            sendResponse(exchange, 405, Map.of("error", "Method not allowed"));
+            return;
+        }
+        String name = stringValue(readJsonBody(exchange).get("serverName"), "");
+        Master master = Master.getInstance();
+        var instance = master.getRunningServers().get(name);
+        if (instance != null && !"OFFLINE".equalsIgnoreCase(instance.status)) {
+            sendResponse(exchange, 409, Map.of("error", "stop the server first"));
+            return;
+        }
+        if (!master.getPersistentServers().release(name)) {
+            sendResponse(exchange, 404, Map.of("error", "no persistent assignment for this server"));
+            return;
+        }
+        sendResponse(exchange, 200, Map.of("released", name));
+    }
+
+    private void handleProxyPlayers(HttpExchange exchange) throws IOException {
+        if (!authenticateRequest(exchange)) {
+            sendResponse(exchange, 401, Map.of("error", "Unauthorized"));
+            return;
+        }
+        if (!"GET".equals(exchange.getRequestMethod())) {
+            sendResponse(exchange, 405, Map.of("error", "Method not allowed"));
+            return;
+        }
+        var relay = Master.getInstance().getProxyRelayService();
+        String name = parseQueryParams(exchange.getRequestURI().getQuery()).get("name");
+        if (name != null) {
+            var player = relay.byName(name);
+            sendResponse(exchange, 200, player.isEmpty() ? Map.of("found", false)
+                    : Map.of("found", true, "uuid", player.get().uuid(), "name", player.get().name(), "server", player.get().server()));
+            return;
+        }
+        List<Map<String, Object>> players = new ArrayList<>();
+        relay.online().forEach(p -> players.add(Map.of("uuid", p.uuid(), "name", p.name(), "server", p.server())));
+        sendResponse(exchange, 200, Map.of("players", players));
+    }
+
+    private void handleProxyMessages(HttpExchange exchange) throws IOException {
+        if (!authenticateRequest(exchange)) {
+            sendResponse(exchange, 401, Map.of("error", "Unauthorized"));
+            return;
+        }
+        if (!"POST".equals(exchange.getRequestMethod())) {
+            sendResponse(exchange, 405, Map.of("error", "Method not allowed"));
+            return;
+        }
+        Map<String, Object> request = readJsonBody(exchange);
+        List<String> targets = new ArrayList<>();
+        if (request.get("targets") instanceof List<?> list) {
+            list.forEach(item -> targets.add(String.valueOf(item)));
+        }
+        String kind = stringValue(request.get("kind"), "");
+        String text = stringValue(request.get("text"), "");
+        if (targets.isEmpty() || targets.size() > 500 || !kind.matches("[A-Z_]{1,32}") || text.length() > 1024) {
+            sendResponse(exchange, 400, Map.of("error", "targets (1-500), kind (A-Z_) and text (max 1024) required"));
+            return;
+        }
+        Map<String, String> data = new HashMap<>();
+        if (request.get("data") instanceof Map<?, ?> map && map.size() <= 16) {
+            map.forEach((k, v) -> data.put(String.valueOf(k), String.valueOf(v)));
+        }
+        List<String> delivered = Master.getInstance().getProxyRelayService().send(targets, kind, text,
+                stringValue(request.get("fromUuid"), ""), stringValue(request.get("fromName"), ""), data);
+        sendResponse(exchange, 200, Map.of("delivered", delivered));
+    }
+
+    private void handlePlayerTransferRequest(HttpExchange exchange) throws IOException {
+        if (!authenticateRequest(exchange)) {
+            sendResponse(exchange, 401, Map.of("error", "Unauthorized"));
+            return;
+        }
+        if (!"POST".equals(exchange.getRequestMethod())) {
+            sendResponse(exchange, 405, Map.of("error", "Method not allowed"));
+            return;
+        }
+        Map<String, Object> request = readJsonBody(exchange);
+        String uuid = stringValue(request.get("playerUuid"), "");
+        String target = stringValue(request.get("targetServer"), "");
+        Master master = Master.getInstance();
+        if (master == null || uuid.isBlank() || !master.getRunningServers().containsKey(target)) {
+            sendResponse(exchange, 400, Map.of("error", "playerUuid and a running targetServer are required"));
+            return;
+        }
+        master.requestTransfer(uuid, target, "API");
+        sendResponse(exchange, 202, Map.of("queued", true, "playerUuid", uuid, "targetServer", target));
+    }
+
     private void handlePartySwitch(HttpExchange exchange) throws IOException {
         if (!authenticateRequest(exchange)) {
             sendResponse(exchange, 401, Map.of("error", "Unauthorized"));
@@ -3597,14 +3881,15 @@ public class CloudHttpServer {
             return;
         }
 
+        String actor = req.get("actorUuid") == null ? "" : req.get("actorUuid").toString();
+        String leader = Master.getInstance().getDataStore().getPartyLeader(partyId);
+        if (leader == null || !leader.equalsIgnoreCase(actor)) {
+            sendResponse(exchange, 403, Map.of("error", "Only the party leader may move the party"));
+            return;
+        }
         List<String> members = Master.getInstance().getDataStore().getPartyMembers(partyId);
         for (String member : members) {
-            Message.PlayerTransfer transfer = new Message.PlayerTransfer();
-            transfer.playerUuid = member;
-            transfer.toServer = targetServer;
-            transfer.reason = "Party switch";
-            Master.getInstance().getServer().sendToAllTCP(transfer);
-            Master.getInstance().getPlayerSessionManager().assignServer(member, targetServer);
+            Master.getInstance().requestTransfer(member, targetServer, "Party switch");
         }
         CentralLogger.audit("api", "party_switch", partyId + " -> " + targetServer + " members=" + members.size());
         sendResponse(exchange, 200, Map.of("message", "party switched", "partyId", partyId, "members", members.size()));
@@ -4396,6 +4681,7 @@ public class CloudHttpServer {
         sendResponse(exchange, 200, Map.of(
                 "playerUuid", profile.playerUuid,
                 "primaryGroup", profile.primaryGroup,
+                "weight", profile.weight,
                 "prefix", profile.prefix,
                 "suffix", profile.suffix,
                 "permissions", permissions,
@@ -4427,6 +4713,7 @@ public class CloudHttpServer {
         sendResponse(exchange, 200, Map.of(
                 "playerUuid", profile.playerUuid,
                 "primaryGroup", profile.primaryGroup,
+                "weight", profile.weight,
                 "prefix", profile.prefix,
                 "suffix", profile.suffix,
                 "permissions", permissions,
@@ -4489,6 +4776,7 @@ public class CloudHttpServer {
                 "permission", permission,
                 "allowed", allowed,
                 "primaryGroup", profile.primaryGroup,
+                "weight", profile.weight,
                 "prefix", profile.prefix,
                 "suffix", profile.suffix
         ));
@@ -4697,6 +4985,7 @@ public class CloudHttpServer {
             sendResponse(exchange, 400, Map.of("error", "groupName required"));
             return;
         }
+        de.kallifabio.cloud.libs.SafeNames.require(groupName, "groupName");
 
         boolean ok = Master.getInstance().getConfigManager().createOrUpdateGroup(groupName, parent);
         if (ok) {
@@ -4811,6 +5100,7 @@ public class CloudHttpServer {
             group = query.substring("group=".length());
         }
 
+        de.kallifabio.cloud.libs.SafeNames.require(group, "group");
         Path versionsPath = Path.of("templates_versions", group);
         if (!Files.exists(versionsPath)) {
             sendResponse(exchange, 200, Map.of("group", group, "versions", List.of()));
@@ -4979,8 +5269,18 @@ public class CloudHttpServer {
             sendResponse(exchange, 503, Map.of("error", "Master not available"));
             return;
         }
+        if (master.getConfigManager().getMasterConfigData().isConfigurationSection(key)) {
+            sendResponse(exchange, 400, Map.of("error", "key must name a single value, not a section"));
+            return;
+        }
         String value = master.getConfigManager().getMaster(key);
-        sendResponse(exchange, 200, Map.of("key", key, "value", value));
+        if (de.kallifabio.cloud.master.security.ConfigAccessPolicy.isSecret(key) && value != null && !value.isBlank()) {
+            value = de.kallifabio.cloud.master.security.ConfigAccessPolicy.MASKED;
+        }
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("key", key);
+        payload.put("value", value);
+        sendResponse(exchange, 200, payload);
     }
 
     private void handleConfigSet(HttpExchange exchange) throws IOException {
@@ -5002,6 +5302,11 @@ public class CloudHttpServer {
         Master master = Master.getInstance();
         if (master == null) {
             sendResponse(exchange, 503, Map.of("error", "Master not available"));
+            return;
+        }
+        if (de.kallifabio.cloud.master.security.ConfigAccessPolicy.requiresOwnerToChange(key)
+                && !"OWNER".equalsIgnoreCase(String.valueOf(requestState("authRole")))) {
+            sendResponse(exchange, 403, Map.of("error", "Only the OWNER key may change " + key));
             return;
         }
         master.getConfigManager().getMasterConfigData().set(key, value);
@@ -5094,10 +5399,62 @@ public class CloudHttpServer {
                 last);
     }
 
+    private java.util.concurrent.ScheduledExecutorService metricsSampler;
+
+    /** Verlauf fuer das Dashboard: alle 10 s ein Punkt, auch wenn gerade niemand zuschaut (letzte Stunde). */
+    private void startMetricsSampler() {
+        metricsSampler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "metrics-sampler");
+            t.setDaemon(true);
+            return t;
+        });
+        metricsSampler.scheduleAtFixedRate(() -> {
+            try {
+                sampleMetrics();
+            } catch (RuntimeException e) {
+                CentralLogger.warn("Metrics", "Verlaufspunkt fehlt: " + e.getMessage());
+            }
+        }, 3, 10, java.util.concurrent.TimeUnit.SECONDS);
+    }
+
+    private void sampleMetrics() {
+        Master master = Master.getInstance();
+        if (master == null || master.getMonitoringService() == null) {
+            return;
+        }
+        Map<String, Object> point = new HashMap<>();
+        point.put("timestamp", System.currentTimeMillis());
+        int online = 0;
+        int players = 0;
+        for (var server : master.getRunningServers().values()) {
+            if ("ONLINE".equalsIgnoreCase(server.status)) {
+                online++;
+            }
+            if (!master.isProxyGroup(server.groupName)) {
+                players += Math.max(0, server.playerCount);
+            }
+        }
+        double cpu = 0;
+        long used = 0;
+        long max = 0;
+        for (var wrapper : master.getConnectedWrappers().values()) {
+            cpu += wrapper.getCpuUsage();
+            used += Math.max(0, wrapper.getMaxMemory() - wrapper.getAvailableMemory());
+            max += wrapper.getMaxMemory();
+        }
+        int wrappers = master.getConnectedWrappers().size();
+        point.put("runningServers", online);
+        point.put("players", Math.max(players, master.getProxyRelayService().online().size()));
+        point.put("cpu", wrappers == 0 ? 0 : Math.round(cpu / wrappers * 10) / 10.0);
+        point.put("memory", max == 0 ? 0 : Math.round(used * 1000.0 / max) / 10.0);
+        point.put("activeAlerts", master.getMonitoringService().getMonitoringSnapshot().get("activeAlerts"));
+        addMetricsHistory(point);
+    }
+
     private void addMetricsHistory(Map<String, Object> snapshot) {
         synchronized (metricHistory) {
             metricHistory.addLast(new HashMap<>(snapshot));
-            while (metricHistory.size() > 180) {
+            while (metricHistory.size() > 360) {
                 metricHistory.removeFirst();
             }
         }
@@ -5132,7 +5489,7 @@ public class CloudHttpServer {
         String html = generateDashboardHTML();
         byte[] payload = html.getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type", "text/html");
-        exchange.getResponseHeaders().set("Cache-Control", "public, max-age=300");
+        exchange.getResponseHeaders().set("Cache-Control", "no-cache");
         exchange.sendResponseHeaders(200, payload.length);
         try (OutputStream os = exchange.getResponseBody()) {
             os.write(payload);
@@ -6161,6 +6518,15 @@ public class CloudHttpServer {
         long now = System.currentTimeMillis();
         cleanupRateLimitState(now);
 
+        // Angemeldete Aufrufer bekommen ein eigenes, groesseres Kontingent je Key: sonst teilen sich Lobbys, Proxy und
+        // Dashboard desselben Rechners 600 Anfragen und sperren sich gegenseitig aus.
+        String presentedKey = readApiKey(exchange);
+        boolean authenticated = presentedKey != null && isKnownApiKey(presentedKey);
+        int limit = authenticated ? RATE_LIMIT_PER_MINUTE * 5 : RATE_LIMIT_PER_MINUTE;
+        if (authenticated) {
+            ip = ip + "|" + actorOf(presentedKey);
+        }
+
         Long blockedUntil = blockedIps.get(ip);
         if (blockedUntil != null && blockedUntil > now) {
             return false;
@@ -6179,7 +6545,7 @@ public class CloudHttpServer {
         }
         timestamps.add(now);
 
-        if (timestamps.size() > RATE_LIMIT_PER_MINUTE) {
+        if (timestamps.size() > limit) {
             blockedIps.put(ip, now + BLOCK_DURATION_MS);
             return false;
         }
@@ -6331,6 +6697,13 @@ public class CloudHttpServer {
         String groupName = stringValue(params.get("groupName"), "");
         String wrapperId = stringValue(params.get("wrapperId"), "");
         String rawPath = stringValue(params.get("path"), "");
+
+        if (!groupName.isBlank()) {
+            de.kallifabio.cloud.libs.SafeNames.require(groupName, "groupName");
+        }
+        if (!serverName.isBlank()) {
+            de.kallifabio.cloud.libs.SafeNames.require(serverName, "serverName");
+        }
 
         Path root;
         String rootLabel;
@@ -6607,13 +6980,14 @@ public class CloudHttpServer {
         }
     }
 
+    private final Map<String, Long> lastAuditedRead = new ConcurrentHashMap<>();
+
     /** Lesezugriffe, die trotzdem ins Audit-Log gehoeren: Keys, Rollen, Audit selbst, Config, Dateien, Template-Downloads. */
     private static boolean isSensitiveRead(String path) {
         String p = path == null ? "" : path.toLowerCase(Locale.ROOT);
         return p.startsWith("/api/v1/auth/keys") || p.startsWith("/api/v1/auth/roles")
                 || p.startsWith("/api/v1/audit/log") || p.startsWith("/api/v1/config")
-                || p.startsWith("/api/v1/files") || p.startsWith("/api/v1/wrapper/templates")
-                || p.startsWith("/api/v1/backups");
+                || p.startsWith("/api/v1/files") || p.startsWith("/api/v1/wrapper/templates");
     }
 
     /** Zaehlt jede Antwort fuer /metrics und schreibt schreibende Requests sowie Auth-Fehler ins Audit-Log. */
@@ -6627,8 +7001,18 @@ public class CloudHttpServer {
             boolean readOnly = "GET".equalsIgnoreCase(method) || "HEAD".equalsIgnoreCase(method)
                     || "OPTIONS".equalsIgnoreCase(method);
             boolean authFailure = status == 401 || status == 403 || status == 429;
-            boolean noisy = path.contains("/heartbeat") || path.contains("/ping");
+            boolean noisy = path.contains("/heartbeat") || path.contains("/ping") || path.contains("/transfers/claim");
             boolean sensitiveRead = readOnly && status < 400 && isSensitiveRead(path);
+            // Ein offenes Dashboard fragt alle paar Sekunden: derselbe Aufrufer und Pfad wird nur alle 5 Minuten notiert.
+            if (sensitiveRead) {
+                String readKey = requestState("authActor") + "|" + path;
+                long now = System.currentTimeMillis();
+                Long last = lastAuditedRead.get(readKey);
+                if (last != null && now - last < 300_000L) {
+                    return;
+                }
+                lastAuditedRead.put(readKey, now);
+            }
             if (!sensitiveRead && ((readOnly && !authFailure) || (noisy && !authFailure))) {
                 return;
             }
@@ -7748,6 +8132,9 @@ public class CloudHttpServer {
     }
 
     public void stop() {
+        if (metricsSampler != null) {
+            metricsSampler.shutdownNow();
+        }
         if (liveWebSocketServer != null) {
             liveWebSocketServer.shutdown();
         }
